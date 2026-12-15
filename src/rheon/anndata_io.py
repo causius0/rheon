@@ -1,0 +1,144 @@
+"""
+Drop-in AnnData integration and distortion-free 2D embedding velocity projection for Rheon.
+"""
+from __future__ import annotations
+from typing import Optional
+import numpy as np
+
+from .model import Rheon
+from .geometry import nystrom_stream_lift
+
+
+def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray:
+    """
+    Project Rheon's mesoscopic directed transition operator P_dir cleanly onto any 2D/3D
+    visualization embedding X_emb (N, d_emb) (e.g., UMAP) without ambient vector distortion.
+    """
+    X_emb = np.asarray(X_emb, dtype=np.float64)
+    sub = model.sub_
+    M = sub["M"]
+    argmax_lm = sub["argmax_lm"]
+    # Compute landmark barycenters in the 2D embedding
+    counts = np.bincount(argmax_lm, minlength=M).astype(np.float64)
+    emb_lm = np.zeros((M, X_emb.shape[1]), dtype=np.float64)
+    zero_c = counts == 0
+    for d in range(X_emb.shape[1]):
+        emb_lm[:, d] = np.bincount(argmax_lm, weights=X_emb[:, d], minlength=M) / np.maximum(counts, 1.0)
+    if np.any(zero_c):
+        emb_lm[zero_c] = X_emb[sub["lm_idx"][zero_c]]
+    # Exact transition-kernel displacement in 2D embedding space: v_emb(a) = sum_b P_dir[a, b] * (y_b - y_a)
+    P_dir = model.P_dir_lm_
+    v_emb_lm = (P_dir @ emb_lm) - (P_dir.sum(axis=1, keepdims=True) * emb_lm)
+    lifted, _ = nystrom_stream_lift(
+        sub["X_den"], sub["Z"], sub["eps_a"],
+        scalars={}, angles={}, matrices={"v_emb": v_emb_lm},
+        device=model.device_,
+    )
+    v_emb = lifted["v_emb"]
+    v_emb[model.is_static_] = 0.0
+    return v_emb
+
+
+def embed_anndata(
+    adata,
+    use_rep: str = "X_pca",
+    time_key: Optional[str] = None,
+    velocity_key: Optional[str] = None,
+    potency_key: Optional[str] = None,
+    root: Optional[int | str | np.ndarray] = None,
+    root_cluster_key: Optional[str] = None,
+    embedding_key: Optional[str] = "X_umap",
+    device: str = "auto",
+    random_state: int = 0,
+    copy: bool = False,
+) -> tuple[object, Rheon]:
+    """
+    Drop-in AnnData interface for Rheon.
+
+    Reads representation `adata.obsm[use_rep]` (auto-computing standard Scanpy PCA if absent),
+    fits Rheon, and stores outputs cleanly into:
+      - `adata.obs['rheon_pseudotime']`
+      - `adata.obs['rheon_cyclic_phase']`
+      - `adata.obs['rheon_fate_entropy']`
+      - `adata.obs['rheon_growth_rate']`
+      - `adata.obs['rheon_branch']`
+      - `adata.obs['rheon_is_static']`
+      - `adata.obsm['rheon_fate_probs']`
+      - `adata.obsm['rheon_velocity']`
+      - `adata.obsm['rheon_velocity_umap']` (if `embedding_key` is in `adata.obsm`)
+      - `adata.uns['rheon']` (topology summary, roots, terminals, branchpoints, branch graph)
+    """
+    ad = adata.copy() if copy else adata
+
+    if use_rep in ad.obsm:
+        X = np.asarray(ad.obsm[use_rep])
+    else:
+        import scanpy as sc
+        ad_tmp = ad.copy()
+        sc.pp.normalize_total(ad_tmp, target_sum=1e4)
+        sc.pp.log1p(ad_tmp)
+        n_hvg = min(2000, ad_tmp.n_vars)
+        if ad_tmp.n_vars > n_hvg:
+            sc.pp.highly_variable_genes(ad_tmp, n_top_genes=n_hvg)
+            ad_tmp = ad_tmp[:, ad_tmp.var["highly_variable"]].copy()
+        n_pcs = min(50, ad_tmp.n_obs - 1, ad_tmp.n_vars - 1)
+        sc.tl.pca(ad_tmp, n_comps=n_pcs, random_state=random_state)
+        X = np.asarray(ad_tmp.obsm["X_pca"])
+        ad.obsm[use_rep] = X
+
+    time_labels = ad.obs[time_key].to_numpy(dtype=np.float64) if time_key is not None else None
+    potency_prior = ad.obs[potency_key].to_numpy(dtype=np.float64) if potency_key is not None else None
+    velocity_prior = np.asarray(ad.obsm[velocity_key], dtype=np.float64) if velocity_key is not None else None
+
+    root_arg = root
+    if isinstance(root, str):
+        if root_cluster_key is not None and root_cluster_key in ad.obs:
+            root_arg = (ad.obs[root_cluster_key].astype(str).to_numpy() == root)
+        elif root in ad.obs_names:
+            root_arg = int(ad.obs_names.get_loc(root))
+        else:
+            raise ValueError(f"root={root!r} not found in obs_names and root_cluster_key not provided.")
+
+    # Pass raw counts only if non-negative and no explicit potency/time/root given
+    counts = None
+    if potency_prior is None and time_labels is None and root_arg is None and ad.X is not None:
+        try:
+            mn = float(ad.X.min())
+            if mn >= 0.0:
+                counts = ad.X
+        except Exception:
+            counts = None
+
+    model = Rheon(device=device, random_state=random_state).fit(
+        X,
+        time_labels=time_labels,
+        velocity_prior=velocity_prior,
+        potency_prior=potency_prior,
+        counts=counts,
+        root=root_arg,
+    )
+
+    ad.obs["rheon_pseudotime"] = model.pseudotime_
+    ad.obs["rheon_cyclic_phase"] = model.cyclic_phase_
+    ad.obs["rheon_fate_entropy"] = model.fate_entropy_
+    ad.obs["rheon_growth_rate"] = model.growth_rate_
+    ad.obs["rheon_branch"] = model.branch_labels_.astype(int)
+    ad.obs["rheon_is_static"] = model.is_static_.astype(bool)
+    ad.obsm["rheon_fate_probs"] = model.fate_probs_
+    ad.obsm["rheon_velocity"] = model.velocity_
+
+    if embedding_key is not None and embedding_key in ad.obsm:
+        emb_suffix = embedding_key.replace("X_", "")
+        ad.obsm[f"rheon_velocity_{emb_suffix}"] = project_velocity_to_embedding(model, ad.obsm[embedding_key])
+
+    ad.uns["rheon"] = {
+        "summary": model.summary(),
+        "roots": model.roots_,
+        "terminals": model.terminals_,
+        "branchpoints": model.branchpoints_,
+        "branch_graph": model.branch_graph_,
+    }
+    return ad, model
+
+
+fit_anndata = embed_anndata
