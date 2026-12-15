@@ -1,5 +1,7 @@
 # Rheon
 
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/rheon/blob/main/paper/RHEON.pdf)
+
 **Scale-invariant, splicing-free manifold flow, persistent-cohomology cycle, and non-equilibrium cell-fate inference at million-cell scale.**
 
 Rheon (*Greek: rheo, "to flow"*) unifies snapshot manifolds, longitudinal multi-timepoint experiments with differential proliferation and apoptosis, and optional directional priors under a single mesoscopic operator framework.
