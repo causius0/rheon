@@ -39,13 +39,13 @@ Rheon operates directly on any `(N, D)` continuous representation (PCA, latent e
 ## Visual Highlights
 
 ### 1. Universal Topological Generality, Unbiased Fates & Switch Drivers
-![Universal Topologies and Fates](https://raw.githubusercontent.com/openevidence/rheon/main/docs/figures/fig1_topology_and_fates.png)
+![Universal Topologies and Fates](docs/figures/fig1_topology_and_fates.png)
 
 ### 2. Splicing-Free Real Biological Atlases & Blind Holdout Generalization
-![Real Biological Atlases](https://raw.githubusercontent.com/openevidence/rheon/main/docs/figures/fig2_biological_atlases.png)
+![Real Biological Atlases](docs/figures/fig2_biological_atlases.png)
 
 ### 3. Million-Cell GPU/CPU Scaling, Zero-Drift `transform()`, and Calibration
-![Scaling and Calibration](https://raw.githubusercontent.com/openevidence/rheon/main/docs/figures/fig3_scaling_and_abstention.png)
+![Scaling and Calibration](docs/figures/fig3_scaling_and_abstention.png)
 
 ---
 
