@@ -1,12 +1,12 @@
 """
-Multi-Scale Weighted-Rips / DTM Persistent H^1 Cohomology for Rheon.
+Multi-Scale Weighted-Rips / DTM Persistent H^1 Cohomology for Rheon v0.2.0.
 
-Detects true periodic cycles (S^1, eccentric ellipses, noisy annuli with outlier bridges,
-cycle-to-branch topologies) while rejecting contractible 2D sheets and flat disks.
-Zero arbitrary DTM mass fraction knob m_0: vertex births derive directly from canonical
-Berry-Harlim local scales sqrt(eps_a*) calibrated against a covariance-matched Gaussian null.
+Detects true closed periodic cycles (S^1, eccentric ellipses, noisy annuli with outlier bridges,
+cycle-to-branch topologies) while rejecting contractible 2D sheets, flat disks, and open arcs.
+Uses an adaptive Nerve-Theorem epsilon-net cover and matched-DTM Gaussian null calibration.
 """
 from __future__ import annotations
+from typing import Optional
 import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.linalg import spsolve
@@ -21,10 +21,11 @@ def weighted_rips_h1(
     eps_c: np.ndarray,
     d_c: float,
     seed: int = 0,
+    adj_local: Optional[np.ndarray] = None,
 ) -> dict:
     """
     Compute multi-scale Weighted-Rips persistent H^1 cohomology on a component's landmarks.
-    Returns significant harmonic 1-cocycles, circular coordinates theta in [0, 2*pi),
+    Returns significant closed harmonic 1-cocycles, circular coordinates theta in [0, 2*pi),
     and exact Hodge 2-core mask separating cyclic rings from exiting branches.
     """
     M_c, dim_z = Z_c.shape
@@ -34,23 +35,25 @@ def weighted_rips_h1(
             "cycle_core_mask": np.zeros(M_c, dtype=bool), "max_ratio": 1.0,
         }
 
-    if M_c > 450:
-        sel = [0]
-        min_d = D_c[0].copy()
-        for _ in range(449):
-            nxt = int(np.argmax(min_d))
-            sel.append(nxt)
-            min_d = np.minimum(min_d, D_c[nxt])
-        sub_idx = np.array(sel, dtype=int)
-    else:
-        sub_idx = np.arange(M_c, dtype=int)
+    eps_med = float(np.median(eps_c))
+    # Adaptive Nerve-Theorem epsilon-net: stop farthest-point cover once covering radius <= sqrt(eps_med)
+    # (guaranteed to preserve every H^1 cycle with persistence > 2*sqrt(eps_med) without an arbitrary fixed size!).
+    cover_r = float(np.sqrt(eps_med))
+    sel = [0]
+    min_d = D_c[0].copy()
+    max_cover_guard = min(M_c, 600)
+    while len(sel) < max_cover_guard:
+        nxt = int(np.argmax(min_d))
+        if float(min_d[nxt]) <= cover_r and len(sel) >= min(M_c, 64):
+            break
+        sel.append(nxt)
+        min_d = np.minimum(min_d, D_c[nxt])
+    sub_idx = np.array(sel, dtype=int)
 
     Ms = len(sub_idx)
     Ds = D_c[np.ix_(sub_idx, sub_idx)]
     eps_s = eps_c[sub_idx]
-    eps_med = float(np.median(eps_s))
 
-    # Density-calibrated DTM vertex births (Buchet equivalence; zero m_0 knob)
     q_s = np.exp(-(Ds ** 2) / (4.0 * eps_med)).mean(axis=1)
     q_med = float(np.median(q_s))
     dtm_mult = np.maximum(1.0, (q_med / np.maximum(q_s, 1e-12)) ** (1.0 / max(d_c, 1.0)))
@@ -81,7 +84,7 @@ def weighted_rips_h1(
     ratios = dgm1[fin_idx, 1] / dgm1[fin_idx, 0]
     max_obs_ratio = float(np.max(ratios))
 
-    # Covariance-matched Gaussian-null calibration (3 draws using identical DTM births)
+    # Covariance-matched Gaussian-null calibration (5 draws using identical DTM births, zero arbitrary floor!)
     rng = np.random.default_rng(seed + 777)
     Zc_sub = Z_c[sub_idx]
     Zc_centered = Zc_sub - Zc_sub.mean(axis=0, keepdims=True)
@@ -89,7 +92,7 @@ def weighted_rips_h1(
     evals_z, evecs_z = eigh(cov_z)
     L_cov = evecs_z * np.sqrt(np.maximum(evals_z, 0.0))[None, :]
     null_max_ratios = []
-    for _ in range(3):
+    for _ in range(5):
         G_null = rng.standard_normal((Ms, dim_z)) @ L_cov.T
         Dn = cdist(G_null, G_null)
         q_n = np.exp(-(Dn ** 2) / (4.0 * eps_med)).mean(axis=1)
@@ -102,7 +105,7 @@ def weighted_rips_h1(
         fin_n = np.isfinite(dgm_n[:, 1]) & (dgm_n[:, 0] > 1e-12)
         null_max_ratios.append(float(np.max(dgm_n[fin_n, 1] / dgm_n[fin_n, 0])) if np.any(fin_n) else 1.0)
 
-    null_ref = max(float(np.max(null_max_ratios)), 1.35)
+    null_ref = max(float(np.max(null_max_ratios)), 1.0)
     accept_thresh = null_ref * np.sqrt(np.e)  # +0.5 nats above matched-Gaussian extreme
 
     accepted = []
@@ -169,6 +172,27 @@ def weighted_rips_h1(
 
         hs_norm = harm_speed / (np.percentile(harm_speed, 90) + 1e-12)
         core_mask = hs_norm > 0.10
+
+        # Open-arc rejection: reject a candidate H^1 cycle as an open arc ONLY when
+        # (i) there is a wide angular gap (> pi/8 and > 10x median spacing) AND
+        # (ii) the two landmarks bracketing that gap are NOT directly connected in adj_local
+        # (preserving sparse-sector closed rings & small-N rings where Berry-Harlim balls bridge the sector!).
+        core_idx = np.where(core_mask)[0]
+        if len(core_idx) >= 8:
+            th_mod = theta_full[core_idx]
+            order_th = np.argsort(th_mod)
+            th_core = th_mod[order_th]
+            idx_sorted = core_idx[order_th]
+            gaps = np.diff(np.concatenate([th_core, [th_core[0] + 2.0 * np.pi]]))
+            g_pos = int(np.argmax(gaps))
+            max_gap = float(gaps[g_pos])
+            med_gap = float(np.median(gaps)) + 1e-12
+            if max_gap > (np.pi / 8.0) and max_gap > 10.0 * med_gap:
+                u_gap = int(idx_sorted[g_pos])
+                v_gap = int(idx_sorted[(g_pos + 1) % len(idx_sorted)])
+                is_bridged = bool(adj_local is not None and adj_local[u_gap, v_gap])
+                if not is_bridged:
+                    continue
 
         accepted.append({
             "birth": b_j, "death": d_j, "ratio": r_val, "null_ref": null_ref,

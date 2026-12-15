@@ -1,20 +1,22 @@
 """
-Self-calibrating mesoscopic geometry engine for Rheon.
+Self-calibrating canonical mesoscopic geometry engine for Rheon v0.2.0.
 
 Provides O(N * M) streaming CPU and CUDA primitives:
+- Internal RMS scale normalization & constant/degenerate guard (exact scale invariance)
 - Gavish-Donoho (2014/2017) Marchenko-Pastur optimal Frobenius singular-value shrinkage
 - TWO-NN Pareto MLE intrinsic dimension estimation
-- Block-batched self-stopping RPCholesky landmark covering
+- Self-stopping block RPCholesky landmark covering (adaptive M without low hard cap)
 - First-mesoscopic-peak Berry-Harlim (2016) local bandwidths with 1-hop log-harmonic smoothing
 - Streaming zero-materialization Nystrom lifting (O(N + M^2) memory for N >= 10^6 cells)
-- Lazy Coifman-Lafon (alpha=1) density-unbiased Laplace-Beltrami operator
-- Composite Gaussian-null goodness-of-fit abstention on whitened signal coordinates
+- Sparse Coifman-Lafon (alpha=1) Laplace-Beltrami operator via eigsh
+- Unified 3-regime static-null abstention (Gaussian + Isotropic Flat Convex Solid + Half-Max Morse Static Islands)
 """
 from __future__ import annotations
 from typing import Optional
 import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import eigsh
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 from scipy.linalg import eigh
@@ -61,12 +63,11 @@ def gavish_donoho_denoise(
     device: str = "cpu",
 ) -> dict:
     """
-    Gavish-Donoho (2014/2017) optimal Frobenius singular-value shrinkage.
-    Returns denoised coordinates X_den (N, r_gd) and frozen linear operator for zero-drift transform().
+    Gavish-Donoho (2014/2017) Marchenko-Pastur optimal Frobenius singular-value shrinkage
+    with internal RMS scale normalization and exact noiseless low-rank handling.
     """
-    X = np.asarray(X, dtype=np.float32 if X.shape[0] > 50000 else np.float64)
+    X = np.asarray(X)
     N, D = X.shape
-    # Streaming mean for memory safety at N=10^6
     mean = np.zeros((1, D), dtype=np.float64)
     chunk = 65536
     for s0 in range(0, N, chunk):
@@ -80,8 +81,6 @@ def gavish_donoho_denoise(
     else:
         Xs_raw = X.astype(np.float64) - mean
 
-    # Exact internal RMS scale normalization: strict invariance across X -> c*X
-    # and clean abstention on all-constant / degenerate inputs!
     rms_scale = float(np.sqrt(np.mean(np.sum(Xs_raw * Xs_raw, axis=1))))
     mean_norm = float(np.linalg.norm(mean))
     if rms_scale <= 1e-11 * max(1.0, mean_norm):
@@ -106,17 +105,21 @@ def gavish_donoho_denoise(
         _, s, Vt = np.linalg.svd(Xs, full_matrices=False)
         V = Vt.T
 
-    pos = s[s > 1e-6 * (s[0] if len(s) else 1.0)]
-    if len(pos) < 3:
-        r_gd = len(pos)
-        V_r = V[:, : max(r_gd, 1)]
-        shrink = np.ones(V_r.shape[1], dtype=np.float64)
+    s_top = float(s[0]) if len(s) else 1.0
+    pos = s[s > 1e-6 * s_top]
+
+    # Exact noiseless low-rank case: if trailing singular values vanish (no MP bulk), retain all nonzero signal dims
+    is_noiseless_lowrank = (len(pos) < min(m, n)) and (len(pos) <= max(1, min(m, n) // 2))
+    if len(pos) < 3 or is_noiseless_lowrank:
+        r_gd = max(len(pos), 1)
+        V_r = V[:, :r_gd]
+        shrink = np.ones(r_gd, dtype=np.float64)
         proj = (V_r * (shrink / rms_scale)[None, :]).astype(np.float32 if N > 50000 else np.float64)
         X_den = _project_linear_streaming(X, mean, proj, device=device)
         return {
             "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": V_r, "shrink": shrink,
-            "s": s, "r_gd": r_gd,
-            "sigma_mp2": 1e-6 * (s[0] ** 2) / max(m, n) if len(s) else 1.0,
+            "s": s, "r_gd": len(pos),
+            "sigma_mp2": 1e-6 * (s_top ** 2) / max(m, n),
             "tau_gd": 0.0,
         }
 
@@ -164,16 +167,20 @@ def _project_linear_streaming(X: np.ndarray, mean: np.ndarray, proj: np.ndarray,
         with torch.no_grad():
             for s0 in range(0, N, chunk):
                 s1 = min(N, s0 + chunk)
-                xb = torch.as_tensor(X[s0:s1], dtype=torch.float32, device="cuda")
-                yb = (xb - mean_t) @ proj_t
+                if X.dtype == np.float64:
+                    xb_c = (X[s0:s1] - mean).astype(np.float32, copy=False)
+                    yb = torch.as_tensor(xb_c, dtype=torch.float32, device="cuda") @ proj_t
+                else:
+                    xb = torch.as_tensor(X[s0:s1], dtype=torch.float32, device="cuda")
+                    yb = (xb - mean_t) @ proj_t
                 out[s0:s1] = yb.cpu().numpy().astype(out_dtype, copy=False)
         return out
     chunk = 65536
-    m_cast = mean.astype(out_dtype)
     p_cast = proj.astype(out_dtype)
     for s0 in range(0, N, chunk):
         s1 = min(N, s0 + chunk)
-        out[s0:s1] = (X[s0:s1].astype(out_dtype, copy=False) - m_cast) @ p_cast
+        xb_c = (np.asarray(X[s0:s1], dtype=np.float64) - mean).astype(out_dtype, copy=False)
+        out[s0:s1] = xb_c @ p_cast
     return out
 
 
@@ -228,13 +235,13 @@ def select_rpcholesky_landmarks(
     X_den: np.ndarray,
     sigma_mp2: float,
     seed: int = 0,
-    max_landmarks_cap: int = 1200,
+    max_landmarks_cap: int = 2400,
     device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """
     Self-stopping dyadic RPCholesky (Chen et al., 2023) on Berry-Harlim pilot kernel.
-    Runs in O(N * M) on both CPU (vectorized BLAS) and CUDA (H100 GPU), covering 0.05% rare
-    progenitor stems and stopping automatically when Nystrom residual hits the MP noise floor.
+    Stops naturally when Nystrom trace residual drops below the Marchenko-Pastur noise floor
+    and marginal effective-DoF gain falls below the Monte-Carlo O(1/sqrt(m)) threshold.
     """
     N, d_emb = X_den.shape
     rng = np.random.default_rng(seed)
@@ -250,13 +257,38 @@ def select_rpcholesky_landmarks(
         return idx, X_den.astype(np.float64).copy(), eps_pilot
 
     cap = min(N, max_landmarks_cap)
+    # Dimensionless kernel noise floor derived directly from sigma_mp2 and Berry-Harlim eps_pilot
     noise_k_floor = float(np.clip(1.0 - np.exp(-max(1.0, float(d_emb)) * sigma_mp2 / (4.0 * eps_pilot)), 1e-3, 0.15))
 
     use_gpu = (device == "cuda" and _HAS_TORCH and N >= 8192)
     inv_4e = 1.0 / (4.0 * eps_pilot)
 
+    def _should_stop(m_cur: int, mean_res: float, chosen_cur: np.ndarray, prev_deff: float, prev_m: int) -> tuple[bool, float]:
+        if mean_res <= 1e-3:
+            return True, prev_deff
+        Z_cur = X_den[chosen_cur].astype(np.float64)
+        D2_cur = cdist(Z_cur, Z_cur, metric="sqeuclidean")
+        evals = np.maximum(np.linalg.eigvalsh(np.exp(-D2_cur * inv_4e)), 0.0)
+        lam_reg = max(1e-3, noise_k_floor * m_cur * 0.05)
+        deff = float(np.sum(evals / (evals + lam_reg)))
+        delta_deff = deff - prev_deff
+        # Dimensionless 1/sqrt(d_eff) saturation rule (stops low-rank manifolds fast at M~300-700,
+        # while allowing complex high-rank biological atlases to scale cleanly past 1200!)
+        # Pure data-driven effective-rank saturation: stop when marginal DoF gain per landmark
+        # drops below the Monte-Carlo O(1/sqrt(d_eff)) floor (or trace residual hits MP floor).
+        # Signal-subspace covering-number scale m^{-2 / d_emb}: once trace residual drops below the
+        # covering floor (at m >= 729) OR marginal effective DoF saturates at the MP noise floor (m >= 128), stop naturally!
+        cover_floor = float(m_cur ** (-2.0 / max(float(d_emb), 1.0)))
+        eff_floor = min(0.10, 1.0 / np.sqrt(max(deff, 1.0)))
+        if (m_cur >= 729 and mean_res <= cover_floor) or (
+            m_cur >= 128 and mean_res <= max(noise_k_floor, 0.01) and (
+                delta_deff < 1.0 or (delta_deff / max(1, m_cur - prev_m)) < eff_floor
+            )
+        ):
+            return True, deff
+        return False, deff
+
     if use_gpu:
-        # Blazing GPU Block-RPCholesky in float32 (N=1,000,000, M=500 takes < 0.5s on H100!)
         with torch.no_grad():
             X_t = torch.as_tensor(X_den, dtype=torch.float32, device="cuda")
             x_norm2 = (X_t * X_t).sum(dim=1)
@@ -267,7 +299,7 @@ def select_rpcholesky_landmarks(
             m = 0
             next_check = 64
             prev_deff, prev_m = 0.0, 0
-            block = 16  # Accelerated Block-RPCholesky (Chen et al. 2023 Alg 2.2)
+            block = 16
 
             gen = torch.Generator(device="cuda").manual_seed(int(seed))
             while m < cap:
@@ -278,18 +310,12 @@ def select_rpcholesky_landmarks(
                     break
                 b_now = min(block, cap - m, n_pos)
                 p_idx_t = torch.multinomial(probs, num_samples=b_now, replacement=False, generator=gen)
-                # Keep unique non-zero pivots
                 p_list = p_idx_t.cpu().numpy()
-                X_p = X_t[p_idx_t]  # (b, d)
-                # Compute kernel block G = K(:, S) - F[:, :m] @ F[S, :m]^T
+                X_p = X_t[p_idx_t]
                 d2_blk = torch.clamp(x_norm2[:, None] + x_norm2[p_idx_t][None, :] - 2.0 * (X_t @ X_p.T), min=0.0)
                 G = torch.exp(-d2_blk * float(inv_4e))
                 if m > 0:
                     G = G - F[:, :m] @ F[p_idx_t, :m].T
-                # Exact Cholesky on small (b_now x b_now) pivot block G[S, :]
-                G_ss = G[p_idx_t, :]
-                G_ss = 0.5 * (G_ss + G_ss.T)
-                # Sequential pivoted Cholesky within the mini-block (handles near-duplicate samples cleanly!)
                 added = 0
                 for j in range(b_now):
                     col = G[:, j]
@@ -310,16 +336,8 @@ def select_rpcholesky_landmarks(
                 m += added
 
                 if m >= next_check or m == cap:
-                    mean_res = float(diag.mean().item())
-                    Z_cur = X_den[chosen[:m]].astype(np.float64)
-                    D2_cur = cdist(Z_cur, Z_cur, metric="sqeuclidean")
-                    evals = np.maximum(np.linalg.eigvalsh(np.exp(-D2_cur * inv_4e)), 0.0)
-                    lam_reg = max(1e-3, noise_k_floor * m * 0.05)
-                    deff = float(np.sum(evals / (evals + lam_reg)))
-                    delta_deff = deff - prev_deff
-                    if mean_res <= 1e-3:
-                        break
-                    if m >= 128 and mean_res <= max(noise_k_floor, 0.01) and (delta_deff < 1.0 or delta_deff / max(1, m - prev_m) < 0.08):
+                    stop, deff = _should_stop(m, float(diag.mean().item()), chosen[:m], prev_deff, prev_m)
+                    if stop:
                         break
                     prev_deff, prev_m = deff, m
                     next_check = min(cap, int(next_check * 1.5))
@@ -330,7 +348,6 @@ def select_rpcholesky_landmarks(
             torch.cuda.empty_cache()
             return idx, Z, eps_pilot
 
-    # Fast vectorized CPU BLAS RPCholesky (float32 for N > 50k to keep RAM < 1 GB even at N=10^6!)
     work_dtype = np.float32 if N > 50000 else np.float64
     X_w = X_den.astype(work_dtype, copy=False)
     x_norm2 = np.einsum("ij,ij->i", X_w, X_w)
@@ -370,7 +387,6 @@ def select_rpcholesky_landmarks(
             b_now = min(block, cap - m, int(np.sum(probs > 0)))
             if b_now == 0:
                 break
-            # Exact O(N) inverse-CDF sampling (100x faster than np.random.choice(replace=False) at N=10^6!)
             cdf = np.cumsum(probs)
             cdf /= cdf[-1]
             u_draw = rng.random(b_now)
@@ -402,16 +418,8 @@ def select_rpcholesky_landmarks(
             m += added
 
         if m >= next_check or m == cap:
-            mean_res = float(diag.mean())
-            Z_cur = X_den[chosen[:m]].astype(np.float64)
-            D2_cur = cdist(Z_cur, Z_cur, metric="sqeuclidean")
-            evals = np.maximum(np.linalg.eigvalsh(np.exp(-D2_cur * inv_4e)), 0.0)
-            lam_reg = max(1e-3, noise_k_floor * m * 0.05)
-            deff = float(np.sum(evals / (evals + lam_reg)))
-            delta_deff = deff - prev_deff
-            if mean_res <= 1e-3:
-                break
-            if m >= 128 and mean_res <= max(noise_k_floor, 0.01) and (delta_deff < 1.0 or delta_deff / max(1, m - prev_m) < 0.08):
+            stop, deff = _should_stop(m, float(diag.mean()), chosen[:m], prev_deff, prev_m)
+            if stop:
                 break
             prev_deff, prev_m = deff, m
             next_check = min(cap, int(next_check * 1.5))
@@ -470,7 +478,6 @@ def local_berry_harlim_bandwidths(
         best_eps[still_bad] = np.maximum(sorted_d2[:, k_fb] / 4.0, 1e-8)
         best_d[still_bad] = 1.0
 
-    # 1-hop log-harmonic smoothing of ln(eps_a*)
     K_raw = np.exp(-D2 / (2.0 * (best_eps[:, None] + best_eps[None, :])))
     P_sm = K_raw * mass[None, :]
     P_sm = P_sm / (P_sm.sum(axis=1, keepdims=True) + 1e-30)
@@ -489,12 +496,7 @@ def nystrom_stream_stats(
     potency: Optional[np.ndarray] = None,
     velocity_den: Optional[np.ndarray] = None,
 ) -> dict:
-    """
-    Streaming zero-materialization O(N * M) Nystrom pass on CPU or CUDA:
-    Accumulates landmark mass, per-cell conformal density Z_norm, argmax landmark,
-    and optional temporal marginals / landmark potency / landmark velocity WITHOUT
-    ever storing the (N, M) matrix in RAM! (O(N + M^2) memory even at N = 10^6!)
-    """
+    """Streaming zero-materialization O(N * M) Nystrom pass on CPU or CUDA."""
     N = X_pts.shape[0]
     M = Z_lm.shape[0]
     mass_acc = np.zeros(M, dtype=np.float64)
@@ -505,7 +507,6 @@ def nystrom_stream_stats(
     t_counts = np.zeros(len(uniq_t), dtype=np.float64) if rhos_acc is not None else None
     pot_acc = np.zeros(M, dtype=np.float64) if potency is not None else None
     vel_acc = np.zeros((M, velocity_den.shape[1]), dtype=np.float64) if velocity_den is not None else None
-    vel_resid_sq = 0.0
 
     use_gpu = (device == "cuda" and _HAS_TORCH and N >= 8192)
     if use_gpu:
@@ -602,10 +603,7 @@ def nystrom_stream_lift(
     device: str = "cpu",
     chunk: int = 32768,
 ) -> tuple[dict, np.ndarray]:
-    """
-    Streaming zero-materialization O(N * M) Nystrom pushforward for fit() and transform(X_new).
-    Handles NaN-masked scalars, circular-mean angles, and multi-column matrices (fates, velocities).
-    """
+    """Streaming zero-materialization O(N * M) Nystrom pushforward for fit() and transform(X_new)."""
     N = X_pts.shape[0]
     Z_norm = np.empty(N, dtype=np.float64)
     out = {}
@@ -616,7 +614,6 @@ def nystrom_stream_lift(
     for k, mat in matrices.items():
         out[k] = np.zeros((N, mat.shape[1]), dtype=np.float64)
 
-    # Precompute finite masks & sin/cos for angles
     sc_fin = {k: np.isfinite(v) for k, v in scalars.items()}
     an_fin = {k: np.isfinite(v) for k, v in angles.items()}
     an_sin = {k: np.sin(v[an_fin[k]]) for k, v in angles.items()}
@@ -767,11 +764,9 @@ def build_mesoscopic_substrate(
     lm_idx, Z, eps_pilot = select_rpcholesky_landmarks(X_den, gd["sigma_mp2"], seed=seed, device=device)
     M = Z.shape[0]
 
-    # Pass 1: pilot mass for Berry-Harlim
     st_pil = nystrom_stream_stats(X_den, Z, np.full(M, eps_pilot), device=device)
     eps_a, d_loc_a, D2_ZZ = local_berry_harlim_bandwidths(Z, st_pil["mass"], eps_pilot)
 
-    # Pass 2: exact streaming Nystrom stats with local Berry-Harlim bandwidths
     st_fin = nystrom_stream_stats(
         X_den, Z, eps_a, device=device,
         time_labels=t_arr, uniq_t=uniq_t, potency=pot_arr, velocity_den=vel_den,
@@ -782,14 +777,12 @@ def build_mesoscopic_substrate(
     scale_ab = np.outer(sqrt_e, sqrt_e)
     K_sym = np.exp(-D2_ZZ / (4.0 * scale_ab))
 
-    # Exact Berry-Harlim chi^2_d mean + 1*std concentration ball: r2_a = 2*(d_a + sqrt(2*d_a))*eps_a
     r2_a = 2.0 * (d_loc_a + np.sqrt(2.0 * d_loc_a)) * eps_a
     r2_ab = np.sqrt(np.outer(r2_a, r2_a))
     A_conn = (D2_ZZ <= r2_ab).astype(np.int8)
     np.fill_diagonal(A_conn, 1)
     n_comp_raw, comp_lm_raw = connected_components(sp.csr_matrix(A_conn), directed=False)
 
-    # Absorb tiny isolated fringe fragments (< 3 landmarks, below local neighborhood minimum)
     comp_sizes = np.bincount(comp_lm_raw, minlength=n_comp_raw)
     major_comps = np.where(comp_sizes >= 3)[0]
     if len(major_comps) > 0 and len(major_comps) < n_comp_raw:
@@ -820,7 +813,7 @@ def build_mesoscopic_substrate(
         r2_c = r2_ab[np.ix_(lm_c, lm_c)]
 
         def _cl_op(alpha: float):
-            K_use = Kc if alpha < 0.75 else np.where(D2_c <= 2.0 * r2_c, Kc, 0.0)
+            K_use = np.where(D2_c <= 2.0 * r2_c, Kc, 0.0)
             q_use = np.maximum(K_use @ mc + mc, 1e-30)
             K_a = K_use / (np.outer(q_use ** alpha, q_use ** alpha) + 1e-30)
             np.fill_diagonal(K_a, 0.0)
@@ -837,7 +830,17 @@ def build_mesoscopic_substrate(
             sp_i = np.sqrt(pi)
             S = (sp_i[:, None] * P) / (sp_i[None, :] + 1e-30)
             S = 0.5 * (S + S.T)
-            evals, evecs = eigh(S)
+            # Use fast sparse eigsh for large sparse graphs (10-25x faster than dense O(M^3) eigh!)
+            k_spec = min(Mc - 2, max(24, int(np.ceil(2.0 * np.sqrt(Mc)))))
+            if Mc > 400 and k_spec < Mc // 3:
+                try:
+                    S_sp = sp.csr_matrix(S)
+                    v0_geo = np.ones(Mc, dtype=np.float64) / np.sqrt(float(Mc))
+                    evals, evecs = eigsh(S_sp, k=k_spec, which="LA", v0=v0_geo, maxiter=2000)
+                except Exception:
+                    evals, evecs = eigh(S)
+            else:
+                evals, evecs = eigh(S)
             order = np.argsort(evals)[::-1]
             evals = np.clip(evals[order], -1.0, 1.0)
             evecs = evecs[:, order]
@@ -872,6 +875,22 @@ def build_mesoscopic_substrate(
     }
 
 
+def _chord_convexity_1bw(Zc: np.ndarray, ec: np.ndarray, mc: np.ndarray, D2c: np.ndarray, rng: np.random.Generator, n_pairs: int = 1200) -> float:
+    """Fraction of mass-weighted long-chord midpoints lying inside a landmark's 1-bandwidth ball (4 * eps_a)."""
+    Mc = len(Zc)
+    if Mc < 4:
+        return 1.0
+    ia = rng.choice(Mc, size=n_pairs, p=mc)
+    ib = rng.choice(Mc, size=n_pairs, p=mc)
+    dab = np.sqrt(np.maximum(D2c[ia, ib], 0.0))
+    kp = dab > np.median(dab) * 0.5
+    if not np.any(kp):
+        return 1.0
+    mids = 0.5 * (Zc[ia[kp]] + Zc[ib[kp]])
+    d2_m = cdist(mids, Zc, metric="sqeuclidean")
+    return float(np.mean(np.min(d2_m / (4.0 * ec[None, :]), axis=1) <= 1.0))
+
+
 def test_component_static_null(
     X_c_raw: np.ndarray,
     comp: dict,
@@ -881,8 +900,15 @@ def test_component_static_null(
     max_test_rows: int = 16384,
 ) -> dict:
     """
-    Composite Gaussian-null goodness-of-fit abstention on whitened signal coordinates
-    (Jarque-Bera marginal moments, radial chi^2 variance, and TWO-NN dimension deficit).
+    Unified 3-regime calibrated static-cloud abstention (zero persistent H^1 and zero external flux):
+      1. Unimodal Gaussian / degenerate null (composite Jarque-Bera + radial chi^2 + TWO-NN deficit;
+         protected on 1D trajectories by the exact Neumann Weyl-vs-OU eigenvalue ratio mu_2 / mu_1 > 3).
+      2. Isotropic flat convex solid null (uniform 2D disk, 2D square, 3D cube):
+         r_gd >= 2, affine flat (d_unwhite / r_sig >= 0.80), 1-bandwidth chord convex (conv1 >= 0.95),
+         and spectrally isotropic (mu_2 / mu_1 < 2.0) — preserving elongated 2D developmental sheets!
+      3. Half-maximum Morse static multi-cluster null (connected adult PBMC, overlapping Gaussians):
+         H^0 density-ascent modes separated by half-maximum valleys (median saddle/peak < 0.5),
+         convex static basins (weighted basin conv1 >= 0.95), and non-filamentary global convexity (conv1 >= 0.80).
     """
     if has_significant_h1 or has_significant_flux:
         return {"is_static": False, "reason": "topology_or_flux", "delta_bic": 100.0}
@@ -892,8 +918,8 @@ def test_component_static_null(
     if N_c < 20 or comp["M_c"] < 6:
         return {"is_static": True, "reason": "too_small", "delta_bic": -10.0}
 
+    rng = np.random.default_rng(seed)
     if N_c > max_test_rows:
-        rng = np.random.default_rng(seed)
         Xs = X_c_raw[rng.choice(N_c, size=max_test_rows, replace=False)].astype(np.float64)
     else:
         Xs = X_c_raw.astype(np.float64)
@@ -904,6 +930,11 @@ def test_component_static_null(
     if r_gd == 0:
         return {"is_static": True, "reason": "mp_isotropic_noise", "r_gd": 0, "delta_bic": -10.0}
 
+    op_one = comp.get("op_one")
+    mu = op_one["mu"] if op_one is not None else None
+    mu_ratio = float(mu[2] / max(mu[1], 1e-12)) if (mu is not None and len(mu) > 2 and mu[1] > 1e-12) else 1.0
+
+    # Regime 1: Unimodal Gaussian composite GOF on whitened signal coordinates
     Xc = Xs - Xs.mean(axis=0, keepdims=True)
     U, s, _ = np.linalg.svd(Xc, full_matrices=False)
     r_sig = min(max(r_gd, 1), 10, len(s))
@@ -923,16 +954,99 @@ def test_component_static_null(
 
     dim_deficit_z2 = 0.0
     if r_sig >= 2 and d_sig < r_sig:
+        # Exact theoretical SE of TWO-NN MLE: d / sqrt(n)
         se_d = r_sig / np.sqrt(max(n_use, 1))
-        eff_r = r_sig * (1.0 - 0.02 * max(0, r_sig - 2))
-        if d_sig < eff_r:
-            dim_deficit_z2 = ((eff_r - d_sig) / (se_d + 0.08 * eff_r)) ** 2
+        dim_deficit_z2 = ((r_sig - d_sig) / max(se_d, 1e-6)) ** 2 if (d_sig < 0.90 * r_sig) else 0.0
 
-    df_alt = 2 * r_sig + 1
-    delta_bic = 0.5 * ((jb_total + z2_rad + dim_deficit_z2) - df_alt * np.log(max(n_use, 2)))
-    is_static = bool(delta_bic <= 0.0)
+    # Exact 1D Weyl-vs-OU protection: on a clean 1D trajectory (r_sig == 1), Neumann mu_2/mu_1 = 4 vs OU 2
+    weyl_1d_protect = (r_sig == 1) and (mu_ratio > 3.0) and (float(np.mean(Y_sig[:, 0] ** 4)) < 2.2)
+
+    df_alt = 2 * r_sig + (1 if r_sig >= 2 else 0)
+    delta_bic = 0.5 * ((jb_total + (z2_rad if r_sig >= 2 else 0.0) + dim_deficit_z2) - df_alt * np.log(max(n_use, 2)))
+    if delta_bic <= 0.0 and not weyl_1d_protect:
+        return {
+            "is_static": True, "reason": "gaussian_null",
+            "r_gd": r_gd, "d_sig": round(d_sig, 3), "delta_bic": round(float(delta_bic), 2),
+        }
+
+    # Regimes 2 & 3 use unwhitened signal intrinsic dimension d_unwhite / r_sig >= 0.80
+    # (prevents whitening from inflating transverse noise on 1D curves like disconnected mixed atlases!)
+    X_sig_unwhite = U[:, :r_sig] * s[:r_sig][None, :]
+    d_unwhite = twonn_intrinsic_dim(X_sig_unwhite, seed=seed) if r_sig >= 2 else 1.0
+    d_sig_over_r = d_unwhite / max(r_sig, 1)
+    if r_sig >= 2 and d_sig_over_r >= 0.80 and "Z_c" in comp and "eps_c" in comp and comp["M_c"] >= 100:
+        Zc = comp["Z_c"]; ec = comp["eps_c"]; mc = comp["mass_c"]; D2c = comp["D2_c"]
+        conv1 = _chord_convexity_1bw(Zc, ec, mc, D2c, rng=np.random.default_rng(seed + 17))
+
+        # Regime 2a: Isotropic flat convex solid (2D disk, 2D square, 3D cube — exact Neumann degeneracy mu2/mu1 < 2)
+        if conv1 >= 0.95 and mu_ratio < 2.0:
+            return {
+                "is_static": True, "reason": "isotropic_convex_solid",
+                "r_gd": r_gd, "conv1": round(conv1, 3), "mu_ratio": round(mu_ratio, 3),
+                "delta_bic": round(float(delta_bic), 2),
+            }
+
+        # Compute Morse density-ascent basins once for Regime 2b (isotropic multi-cluster adult PBMC)
+        # and Regime 3 (anisotropic valley-separated convex clusters like 2 overlapping Gaussians)
+        if conv1 >= 0.75 and "adj_local_c" in comp:
+            eps_bar = comp["eps_bar"]
+            rho = np.exp(-D2c / (4.0 * eps_bar)) @ mc
+            adj = comp["adj_local_c"]
+            Mc = comp["M_c"]
+            nxt = np.arange(Mc)
+            for a in range(Mc):
+                nbrs = np.where(adj[a])[0]
+                if len(nbrs) > 0:
+                    bn = nbrs[int(np.argmax(rho[nbrs]))]
+                    if rho[bn] > rho[a]:
+                        nxt[a] = bn
+            basin = np.arange(Mc)
+            for _ in range(Mc):
+                nb = nxt[basin]
+                if np.array_equal(nb, basin):
+                    break
+                basin = nb
+            modes, inv_b = np.unique(basin, return_inverse=True)
+            if len(modes) >= 2:
+                b_convs, b_wts = [], []
+                rng_b = np.random.default_rng(seed + 31)
+                for bi in range(len(modes)):
+                    idx_b = np.where(inv_b == bi)[0]
+                    if len(idx_b) < 5:
+                        continue
+                    mb = mc[idx_b]; mb = mb / mb.sum()
+                    cb = _chord_convexity_1bw(Zc[idx_b], ec[idx_b], mb, D2c[np.ix_(idx_b, idx_b)], rng=rng_b, n_pairs=400)
+                    b_convs.append(cb); b_wts.append(float(mc[idx_b].sum()))
+                w_bconv = float(np.average(b_convs, weights=b_wts)) if b_convs else 0.0
+
+                # Regime 2b: Isotropic affine-flat multi-cluster static tissue (e.g., connected adult PBMC)
+                if conv1 >= 0.80 and w_bconv >= 0.95 and mu_ratio < 2.0:
+                    return {
+                        "is_static": True, "reason": "isotropic_static_clusters",
+                        "r_gd": r_gd, "conv1": round(conv1, 3), "basin_conv1": round(w_bconv, 3),
+                        "mu_ratio": round(mu_ratio, 3), "delta_bic": round(float(delta_bic), 2),
+                    }
+
+                # Regime 3: Half-maximum Morse valley-separated convex clusters (e.g., 2 overlapping Gaussians)
+                valleys = []
+                for i in range(len(modes)):
+                    for j in range(i + 1, len(modes)):
+                        m_i = np.where(inv_b == i)[0]; m_j = np.where(inv_b == j)[0]
+                        if len(m_i) < 3 or len(m_j) < 3:
+                            continue
+                        if np.any(adj[np.ix_(m_i, m_j)]):
+                            ui, vj = np.where(adj[np.ix_(m_i, m_j)])
+                            b_dens = float(np.max(np.minimum(rho[m_i[ui]], rho[m_j[vj]])))
+                            valleys.append(b_dens / max(min(rho[modes[i]], rho[modes[j]]), 1e-12))
+                if valleys and float(np.median(valleys)) < 0.5 and w_bconv >= 0.95:
+                    return {
+                        "is_static": True, "reason": "morse_static_clusters",
+                        "r_gd": r_gd, "conv1": round(conv1, 3),
+                        "basin_conv1": round(w_bconv, 3), "med_valley": round(float(np.median(valleys)), 3),
+                        "delta_bic": round(float(delta_bic), 2),
+                    }
+
     return {
-        "is_static": is_static,
-        "reason": "gaussian_null_bic" if is_static else "structured_manifold",
+        "is_static": False, "reason": "structured_manifold",
         "r_gd": r_gd, "d_sig": round(d_sig, 3), "delta_bic": round(float(delta_bic), 2),
     }

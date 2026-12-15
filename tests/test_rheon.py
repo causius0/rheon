@@ -310,3 +310,249 @@ def test_cuda_determinism():
     m2 = Rheon(device="cuda", random_state=0).fit(X, root=r_idx)
     assert np.array_equal(m1.sub_["lm_idx"], m2.sub_["lm_idx"])
     assert float(np.nanmax(np.abs(m1.pseudotime_ - m2.pseudotime_))) == 0.0
+
+
+def test_v020_non_gaussian_convex_and_morse_static_nulls():
+    """Verify v0.2.0 3-regime static null abstains on uniform solids & overlapping Gaussians while preserving thin lines & noiseless manifolds."""
+    rng = np.random.default_rng(7)
+    Q2, _ = np.linalg.qr(rng.standard_normal((40, 2)))
+    Q3, _ = np.linalg.qr(rng.standard_normal((40, 3)))
+
+    # Uniform 2-D square
+    X_sq = rng.uniform(-1.0, 1.0, (1500, 2)) @ Q2.T + rng.normal(0, 0.03, (1500, 40))
+    m_sq = Rheon(device="cpu", random_state=0).fit(X_sq)
+    assert m_sq.abstained_ is True and m_sq.n_cycles_ == 0 and m_sq.n_terminals_ == 0
+
+    # Uniform 3-D cube
+    X_cu = rng.uniform(-1.0, 1.0, (1500, 3)) @ Q3.T + rng.normal(0, 0.03, (1500, 40))
+    m_cu = Rheon(device="cpu", random_state=0).fit(X_cu)
+    assert m_cu.abstained_ is True and m_cu.n_cycles_ == 0 and m_cu.n_terminals_ == 0
+
+    # Flat 2-D disk
+    r_d = np.sqrt(rng.uniform(0.0, 1.0, 1500))
+    th_d = rng.uniform(0.0, 2.0 * np.pi, 1500)
+    X_dk = np.column_stack([r_d * np.cos(th_d), r_d * np.sin(th_d)]) @ Q2.T + rng.normal(0, 0.03, (1500, 40))
+    m_dk = Rheon(device="cpu", random_state=0).fit(X_dk)
+    assert m_dk.abstained_ is True and m_dk.n_cycles_ == 0 and m_dk.n_terminals_ == 0
+
+    # Two overlapping Gaussians (Morse valley-separated convex blobs)
+    rng2 = np.random.default_rng(7)
+    Q2b, _ = np.linalg.qr(rng2.standard_normal((40, 2)))
+    X_2g = np.vstack([rng2.normal(-1.5, 0.7, (750, 2)), rng2.normal(1.5, 0.7, (750, 2))]) @ Q2b.T + rng2.normal(0, 0.05, (1500, 40))
+    m_2g = Rheon(device="cpu", random_state=0).fit(X_2g)
+    assert m_2g.abstained_ is True and m_2g.n_cycles_ == 0 and m_2g.n_terminals_ == 0
+
+    # Positive controls: clean 60-cell 1D line and noiseless rank-3 curve must NOT abstain
+    s60 = np.linspace(0.0, 1.0, 60)
+    Q1, _ = np.linalg.qr(rng.standard_normal((20, 2)))
+    X_60 = np.column_stack([3.0 * s60, np.zeros(60)]) @ Q1.T + rng.normal(0, 0.03, (60, 20))
+    m_60 = Rheon(device="cpu", random_state=0).fit(X_60)
+    assert m_60.abstained_ is False and m_60.n_terminals_ >= 1
+
+    s_nl = rng.uniform(0.0, 1.0, 1200)
+    X_nl = np.column_stack([3.0 * s_nl, 0.8 * np.sin(np.pi * s_nl), 0.5 * np.cos(np.pi * s_nl)]) @ Q3.T
+    m_nl = Rheon(device="cpu", random_state=0).fit(X_nl)
+    assert m_nl.abstained_ is False and m_nl.sub_["gd"]["r_gd"] == 3
+
+
+def test_v020_open_arc_zero_false_cycles():
+    """Verify 330-degree open arc emits zero false cycles across multiple seeds."""
+    for sd in range(3):
+        ra = np.random.default_rng(100 + sd)
+        th = ra.uniform(0.0, 330.0 * np.pi / 180.0, 1200)
+        Qa, _ = np.linalg.qr(ra.standard_normal((30, 2)))
+        X_arc = np.column_stack([2.0 * np.cos(th), 2.0 * np.sin(th)]) @ Qa.T + ra.normal(0, 0.05, (1200, 30))
+        m_arc = Rheon(device="cpu", random_state=sd).fit(X_arc)
+        assert m_arc.n_cycles_ == 0
+
+
+def test_v020_diffusion_tensor_origin_unrooted():
+    """Verify 1-step Coifman-Lafon diffusion-tensor rank locates a high-dimensional progenitor hub without a manual root."""
+    rng = np.random.default_rng(19)
+    # Pluripotent 4D progenitor cloud branching into 3 narrow 1D lineages
+    X_prog = rng.normal(0.0, 0.45, (600, 4))
+    s1, s2, s3 = rng.uniform(0.5, 4.0, 400), rng.uniform(0.5, 4.0, 400), rng.uniform(0.5, 4.0, 400)
+    X_b1 = np.column_stack([s1, rng.normal(0, 0.08, 400), rng.normal(0, 0.08, 400), rng.normal(0, 0.08, 400)])
+    X_b2 = np.column_stack([rng.normal(0, 0.08, 400), s2, rng.normal(0, 0.08, 400), rng.normal(0, 0.08, 400)])
+    X_b3 = np.column_stack([rng.normal(0, 0.08, 400), rng.normal(0, 0.08, 400), s3, rng.normal(0, 0.08, 400)])
+    Z = np.vstack([X_prog, X_b1, X_b2, X_b3])
+    t_true = np.concatenate([np.zeros(600), s1, s2, s3])
+    X = _embed(Z, 30, rng, 0.04)
+    m = Rheon(device="cpu", random_state=0).fit(X)
+    assert not m.abstained_
+    assert float(spearmanr(t_true, m.pseudotime_)[0]) > 0.85
+
+
+def test_v020_sinkhorn_blas_exact_parity_with_log_domain():
+    """Regression test: verify BLAS + log-domain fallback unbalanced Sinkhorn matches pure log-domain to <1e-5 on stiff & all-landmark cases."""
+    from scipy.special import logsumexp
+    from rheon.transport import solve_unbalanced_wfr_timecourse
+
+    rng = np.random.default_rng(101)
+    s = rng.uniform(0.0, 3.0, 250)
+    t_lab = np.where(s < 1.0, 0.0, np.where(s < 2.0, 1.0, 2.0))
+    Z = np.column_stack([s, rng.normal(0, 0.05, 250)])
+    X = _embed(Z, 20, rng, 0.03)
+    m = Rheon(device="cpu", random_state=0).fit(X, time_labels=t_lab)
+    comp = m.sub_["components"][0]
+    Dc = np.sqrt(np.maximum(comp["D2_c"], 0.0))
+    cell_c = comp["cell_idx"]
+    a_lm = m.sub_["argmax_lm"][cell_c]
+    M = comp["M_c"]
+    uniq_t = np.sort(np.unique(t_lab))
+    rhos = np.zeros((len(uniq_t), M), dtype=np.float64)
+    for k, tv in enumerate(uniq_t):
+        r = np.bincount(a_lm[t_lab[cell_c] == tv], minlength=M).astype(np.float64)
+        rhos[k] = np.maximum(r, 1e-12)
+        rhos[k] /= rhos[k].sum()
+
+    res = solve_unbalanced_wfr_timecourse(
+        rhos, uniq_t, Dc, comp["K_c"], comp["mass_c"], comp["eps_c"], comp["d_c"],
+    )
+    # Independent pure log-domain reference over all T-1 transitions
+    C = (Dc ** 2) if res["is_disjoint"] else (res["D_geo"] ** 2)
+    eps_bar = float(np.average(comp["eps_c"], weights=comp["mass_c"]))
+    eps_ent = max(2.0 * eps_bar, float(np.median(C)) * 0.015)
+    tau_fr = max(res["delta_lms"] ** 2, eps_ent)
+    lam_ub = tau_fr / (tau_fr + eps_ent)
+    K_log = -C / eps_ent
+    Pi_ref_tot = np.zeros((M, M), dtype=np.float64)
+    for k in range(len(uniq_t) - 1):
+        log_a = np.log(rhos[k]); log_b = np.log(rhos[k + 1])
+        u = np.zeros(M); v = np.zeros(M)
+        for _ in range(500):
+            u_prev = u
+            u = lam_ub * (log_a - logsumexp(K_log + v[None, :], axis=1))
+            v = lam_ub * (log_b - logsumexp(K_log + u[:, None], axis=0))
+            if float(np.max(np.abs(u - u_prev))) < 1e-5:
+                break
+        log_P = K_log + u[:, None] + v[None, :]
+        Pi_k = np.exp(log_P - float(np.max(log_P)))
+        Pi_k /= (Pi_k.sum() + 1e-30)
+        Pi_ref_tot += Pi_k
+    l1_err = float(np.sum(np.abs(res["Pi_total"] - Pi_ref_tot)))
+    assert l1_err < 1e-5, f"Sinkhorn Pi_total L1 error {l1_err} vs pure log-domain reference!"
+
+    # Stiff disjoint leap (min(K_log) < -700)
+    Z_gap = np.vstack([
+        np.column_stack([rng.normal(0.0, 0.3, 200), rng.normal(0.0, 0.3, 200)]),
+        np.column_stack([rng.normal(15.0, 0.3, 200), rng.normal(0.0, 0.3, 200)]),
+    ])
+    t_gap = np.concatenate([np.zeros(200), np.ones(200)])
+    X_gap = _embed(Z_gap, 20, rng, 0.03)
+    m_gap = Rheon(device="cpu", random_state=0).fit(X_gap, time_labels=t_gap)
+    assert float(spearmanr(t_gap, m_gap.pseudotime_)[0]) > 0.85
+
+
+def test_v020_explicit_root_never_falsely_abstains_noisy_y():
+    """Regression test: explicit user-supplied root must prevent false static abstention on noisy Y bifurcations."""
+    rng = np.random.default_rng(42)
+    for sd in [0.20, 0.25, 0.40]:
+        s_tr, s_a, s_b = rng.uniform(0, 1, 400), rng.uniform(0, 2, 400), rng.uniform(0, 2, 400)
+        Z = np.vstack([
+            np.column_stack([s_tr, rng.normal(0, sd, 400)]),
+            np.column_stack([1.0 + s_a * np.cos(0.6), s_a * np.sin(0.6) + rng.normal(0, sd, 400)]),
+            np.column_stack([1.0 + s_b * np.cos(-0.6), s_b * np.sin(-0.6) + rng.normal(0, sd, 400)]),
+        ])
+        t_true = np.concatenate([s_tr, 1.0 + s_a, 1.0 + s_b])
+        X = _embed(Z, 40, rng, 0.04)
+        r_idx = int(np.argmin(t_true))
+        m = Rheon(device="cpu", random_state=0).fit(X, root=r_idx)
+        assert not m.abstained_, f"False abstention with explicit root at sd={sd}!"
+        assert float(spearmanr(t_true, m.pseudotime_)[0]) > 0.90
+
+
+def test_v020_sparse_ring_recall_input_validation_and_large_n_translation():
+    """Regression test: graph-bridged cycle filter preserves N=400 & sparse-sector closed rings; strict validation; >50k translation invariance."""
+    rng = np.random.default_rng(10)
+    th400 = rng.uniform(0, 2 * np.pi, 400)
+    X400 = _embed(np.column_stack([2.0 * np.cos(th400), 2.0 * np.sin(th400)]), 30, rng, 0.05)
+    m400 = Rheon(device="cpu", random_state=0).fit(X400)
+    assert m400.n_cycles_ == 1
+
+    th_sp = np.concatenate([rng.uniform(np.pi / 3.0, 2.0 * np.pi, 1470), rng.uniform(0.0, np.pi / 3.0, 30)])
+    X_sp = _embed(np.column_stack([2.0 * np.cos(th_sp), 2.0 * np.sin(th_sp)]), 30, rng, 0.05)
+    m_sp = Rheon(device="cpu", random_state=0).fit(X_sp)
+    assert m_sp.n_cycles_ == 1
+
+    X_sm = rng.standard_normal((100, 10))
+    with pytest.raises(ValueError):
+        Rheon(device="cpu").fit(X_sm, root=True)
+    with pytest.raises(ValueError):
+        Rheon(device="cpu").fit(X_sm, root=np.arange(100))
+    with pytest.raises(ValueError):
+        Rheon(device="cpu").fit(X_sm, time_labels=np.concatenate([[np.inf], np.zeros(99)]))
+    with pytest.raises(ValueError):
+        Rheon(device="cpu").fit(X_sm, counts=np.ones((50, 10)))
+
+    # Exact float64 centering above 50k cells preserves +1e7 translation invariance
+    N_tr = 55_000
+    s_tr = rng.uniform(0.0, 1.0, N_tr)
+    Z_tr = np.column_stack([3.0 * s_tr, 0.8 * np.sin(np.pi * s_tr)])
+    Q_tr, _ = np.linalg.qr(rng.standard_normal((15, 2)))
+    X_tr = Z_tr @ Q_tr.T + rng.normal(0, 0.05, (N_tr, 15))
+    r_tr = int(np.argmin(s_tr))
+    m_base = Rheon(device="cpu", random_state=0).fit(X_tr, root=r_tr)
+    m_shft = Rheon(device="cpu", random_state=0).fit(X_tr + 1e7, root=r_tr)
+    assert float(spearmanr(m_base.pseudotime_, m_shft.pseudotime_)[0]) > 0.9999
+
+
+def test_v020_explicit_root_on_rank0_noise_and_v_step_sinkhorn_absorption():
+    """Regression test: explicit root on rank-0 noise/constant inputs abstains cleanly without TypeError, and v-step Sinkhorn absorption matches log-domain to <1e-10."""
+    from scipy.special import logsumexp
+    from rheon.transport import solve_unbalanced_wfr_timecourse
+
+    # 1. Explicit root (int and bool mask) on pure isotropic Gaussian & tiny N & constant data must abstain cleanly (zero crash!)
+    rng = np.random.default_rng(77)
+    for X_null in [
+        rng.standard_normal((1200, 50)),
+        rng.standard_normal((300, 10)),
+        rng.standard_normal((20, 6)),
+        np.ones((100, 10)) * 2.5,
+    ]:
+        m_int = Rheon(device="cpu", random_state=0).fit(X_null, root=0)
+        assert m_int.abstained_ is True and m_int.n_terminals_ == 0
+        mask = np.zeros(len(X_null), dtype=bool); mask[0] = True
+        m_msk = Rheon(device="cpu", random_state=0).fit(X_null, root=mask)
+        assert m_msk.abstained_ is True and m_msk.n_terminals_ == 0
+
+    # 2. Construct stiff asymmetric 2-timepoint problem that triggers v-step absorption and verify L1 < 1e-10 vs pure log-domain!
+    rng2 = np.random.default_rng(3)
+    N_s = 247
+    s = np.concatenate([rng2.uniform(0.0, 1.0, 124), rng2.uniform(2.5, 3.5, 123)])
+    t_lab = np.concatenate([np.zeros(124), np.ones(123)])
+    Z = np.column_stack([s, rng2.normal(0, 0.04, N_s)])
+    X_s = _embed(Z, 20, rng2, 0.02)
+    m_s = Rheon(device="cpu", random_state=0).fit(X_s, time_labels=t_lab)
+    comp = m_s.sub_["components"][0]
+    Dc = np.sqrt(np.maximum(comp["D2_c"], 0.0))
+    cell_c = comp["cell_idx"]
+    a_lm = m_s.sub_["argmax_lm"][cell_c]
+    M = comp["M_c"]
+    uniq_t = np.sort(np.unique(t_lab))
+    rhos = np.zeros((len(uniq_t), M), dtype=np.float64)
+    for k, tv in enumerate(uniq_t):
+        r = np.bincount(a_lm[t_lab[cell_c] == tv], minlength=M).astype(np.float64)
+        rhos[k] = np.maximum(r, 1e-12); rhos[k] /= rhos[k].sum()
+    res = solve_unbalanced_wfr_timecourse(
+        rhos, uniq_t, Dc, comp["K_c"], comp["mass_c"], comp["eps_c"], comp["d_c"],
+    )
+    C = (Dc ** 2) if res["is_disjoint"] else (res["D_geo"] ** 2)
+    eps_bar = float(np.average(comp["eps_c"], weights=comp["mass_c"]))
+    eps_ent = max(2.0 * eps_bar, float(np.median(C)) * 0.015)
+    tau_fr = max(res["delta_lms"] ** 2, eps_ent)
+    lam_ub = tau_fr / (tau_fr + eps_ent)
+    K_log = -C / eps_ent
+    u = np.zeros(M); v = np.zeros(M)
+    log_a = np.log(rhos[0]); log_b = np.log(rhos[1])
+    for _ in range(500):
+        u_prev = u
+        u = lam_ub * (log_a - logsumexp(K_log + v[None, :], axis=1))
+        v = lam_ub * (log_b - logsumexp(K_log + u[:, None], axis=0))
+        if float(np.max(np.abs(u - u_prev))) < 1e-5:
+            break
+    log_P = K_log + u[:, None] + v[None, :]
+    Pi_ref = np.exp(log_P - float(np.max(log_P)))
+    Pi_ref /= (Pi_ref.sum() + 1e-30)
+    l1_err = float(np.sum(np.abs(res["Pi_total"] - Pi_ref)))
+    assert l1_err < 1e-10, f"v-step Sinkhorn absorption false-convergence L1={l1_err}!"

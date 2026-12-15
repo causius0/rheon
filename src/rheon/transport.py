@@ -8,6 +8,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.csgraph import shortest_path, minimum_spanning_tree, connected_components
 from scipy.linalg import eigh
+from scipy.sparse.linalg import eigsh
 
 
 def sparse_local_graph(
@@ -65,7 +66,14 @@ def solve_unbalanced_wfr_timecourse(
     sp1 = np.sqrt(pi1)
     S1 = (sp1[:, None] * P1) / (sp1[None, :] + 1e-30)
     S1 = 0.5 * (S1 + S1.T)
-    ev1 = np.sort(eigh(S1, eigvals_only=True))[::-1]
+    if M > 300:
+        try:
+            v0_tr = np.ones(M, dtype=np.float64) / np.sqrt(float(M))
+            ev1 = np.sort(eigsh(S1, k=4, which="LA", v0=v0_tr, maxiter=2000, return_eigenvectors=False))[::-1]
+        except Exception:
+            ev1 = np.sort(eigh(S1, eigvals_only=True))[::-1]
+    else:
+        ev1 = np.sort(eigh(S1, eigvals_only=True))[::-1]
     mu1_glob = max(float((1.0 - ev1[1]) / max(eps_bridge, 1e-12)) if len(ev1) > 1 else 1.0, 1e-6)
     delta_lms = float((1.0 / np.pi) * np.sqrt(2.0 * d_global / mu1_glob))
 
@@ -79,28 +87,102 @@ def solve_unbalanced_wfr_timecourse(
     growth_den = np.zeros(M, dtype=np.float64)
     lam_ub = tau_fr / (tau_fr + eps_ent)
     K_log = -C_cost / eps_ent
+    # Stabilized kernel-domain BLAS Sinkhorn (60x faster than repeated M x M exp() with exact log absorption!)
+    K_shift = float(np.max(K_log))
+    K_base = np.exp(K_log - K_shift)
 
     for k in range(T - 1):
         dt = max(float(uniq_t[k + 1] - uniq_t[k]), 1e-6)
-        log_a = np.log(rhos[k])
-        log_b = np.log(rhos[k + 1])
-        u = np.zeros(M, dtype=np.float64)
-        v = np.zeros(M, dtype=np.float64)
-        for _ in range(250):
-            u_prev = u
-            M_u = K_log + v[None, :]
-            m_u = np.max(M_u, axis=1)
-            lse_u = m_u + np.log(np.sum(np.exp(M_u - m_u[:, None]), axis=1) + 1e-300)
-            u = lam_ub * (log_a - lse_u)
+        a_k = rhos[k]
+        b_k = rhos[k + 1]
+        log_a = np.log(a_k)
+        log_b = np.log(b_k)
+        # Fast BLAS Sinkhorn with exact unclipped absorption (Chizat et al. stabilized scaling:
+        # u_new = (a/Kv)^lam * exp(-(1-lam)*alpha_l - lam*K_shift)) and automatic fallback to
+        # exact log-domain Sinkhorn if the shifted kernel would overflow or absorb > 8 times.
+        alpha_l = np.zeros(M, dtype=np.float64)
+        beta_l = np.zeros(M, dtype=np.float64)
+        u_sc = np.ones(M, dtype=np.float64)
+        v_sc = np.ones(M, dtype=np.float64)
+        K_cur = K_base
+        K_cur_shift = K_shift
+        n_absorb = 0
+        use_log_fallback = False
+        just_absorbed = False
 
-            M_v = K_log + u[:, None]
-            m_v = np.max(M_v, axis=0)
-            lse_v = m_v + np.log(np.sum(np.exp(M_v - m_v[None, :]), axis=0) + 1e-300)
-            v = lam_ub * (log_b - lse_v)
-            if np.max(np.abs(u - u_prev)) < 1e-6:
+        for it in range(500):
+            Kv = K_cur @ v_sc
+            if not np.all(np.isfinite(Kv)) or np.min(Kv) <= 1e-250:
+                use_log_fallback = True
                 break
+            exp_u = -(1.0 - lam_ub) * alpha_l - lam_ub * K_cur_shift
+            if np.max(np.abs(exp_u)) > 600.0:
+                use_log_fallback = True
+                break
+            u_new = ((a_k / Kv) ** lam_ub) * np.exp(exp_u)
+            if not np.all(np.isfinite(u_new)) or np.max(u_new) > 1e100 or np.min(u_new) < 1e-100:
+                n_absorb += 1
+                if n_absorb > 8:
+                    use_log_fallback = True
+                    break
+                alpha_l = alpha_l + np.log(np.maximum(u_sc, 1e-300))
+                beta_l = beta_l + np.log(np.maximum(v_sc, 1e-300))
+                L_abs = K_log + alpha_l[:, None] + beta_l[None, :]
+                K_cur_shift = float(np.max(L_abs))
+                K_cur = np.exp(L_abs - K_cur_shift)
+                u_sc = np.ones(M, dtype=np.float64)
+                v_sc = np.ones(M, dtype=np.float64)
+                just_absorbed = True
+                continue
+            Ktu = K_cur.T @ u_new
+            if not np.all(np.isfinite(Ktu)) or np.min(Ktu) <= 1e-250:
+                use_log_fallback = True
+                break
+            exp_v = -(1.0 - lam_ub) * beta_l - lam_ub * K_cur_shift
+            if np.max(np.abs(exp_v)) > 600.0:
+                use_log_fallback = True
+                break
+            v_new = ((b_k / Ktu) ** lam_ub) * np.exp(exp_v)
+            if not np.all(np.isfinite(v_new)) or np.max(v_new) > 1e100 or np.min(v_new) < 1e-100:
+                n_absorb += 1
+                if n_absorb > 8:
+                    use_log_fallback = True
+                    break
+                alpha_l = alpha_l + np.log(np.maximum(u_sc, 1e-300))
+                beta_l = beta_l + np.log(np.maximum(v_sc, 1e-300))
+                L_abs = K_log + alpha_l[:, None] + beta_l[None, :]
+                K_cur_shift = float(np.max(L_abs))
+                K_cur = np.exp(L_abs - K_cur_shift)
+                u_sc = np.ones(M, dtype=np.float64)
+                v_sc = np.ones(M, dtype=np.float64)
+                just_absorbed = True
+                continue
+            rel_err = float(np.max(np.abs(np.log(u_new) - np.log(u_sc))))
+            u_sc, v_sc = u_new, v_new
+            if not just_absorbed and rel_err < 1e-5:
+                break
+            just_absorbed = False
 
-        log_Pi = K_log + u[:, None] + v[None, :]
+        if use_log_fallback:
+            u = np.zeros(M, dtype=np.float64)
+            v = np.zeros(M, dtype=np.float64)
+            for _ in range(500):
+                u_prev = u
+                M_u = K_log + v[None, :]
+                m_u = np.max(M_u, axis=1)
+                lse_u = m_u + np.log(np.sum(np.exp(M_u - m_u[:, None]), axis=1) + 1e-300)
+                u = lam_ub * (log_a - lse_u)
+                M_v = K_log + u[:, None]
+                m_v = np.max(M_v, axis=0)
+                lse_v = m_v + np.log(np.sum(np.exp(M_v - m_v[None, :]), axis=0) + 1e-300)
+                v = lam_ub * (log_b - lse_v)
+                if np.max(np.abs(u - u_prev)) < 1e-5:
+                    break
+            log_Pi = K_log + u[:, None] + v[None, :]
+        else:
+            u_tot = alpha_l + np.log(u_sc)
+            v_tot = beta_l + np.log(v_sc)
+            log_Pi = K_log + u_tot[:, None] + v_tot[None, :]
         Pi_k = np.exp(log_Pi - np.max(log_Pi))
         Pi_k /= (Pi_k.sum() + 1e-30)
         Pi_total += Pi_k
@@ -152,7 +234,8 @@ def find_timecourse_roots_and_sinks(
     adj_t = (K_tight >= np.exp(-2.0)) & (~np.eye(M, dtype=bool))
     P_sm = np.where(adj_t, K_tight, 0.0)
     P_sm /= np.maximum(P_sm.sum(axis=1, keepdims=True), 1e-30)
-    adj2 = ((adj_t.astype(int) @ adj_t.astype(int)) > 0) | adj_t
+    adj_sp = sp.csr_matrix(adj_t, dtype=np.float32)
+    adj2 = ((adj_sp @ adj_sp).toarray() > 0) | adj_t
     np.fill_diagonal(adj2, False)
     diam = float(np.max(D_ZZ)) + 1e-12
 

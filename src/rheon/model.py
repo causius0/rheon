@@ -91,17 +91,23 @@ class Rheon:
             raise ValueError("Input X must contain only finite values (no NaN or Inf).")
         N, D = X.shape
         if root is not None:
+            if isinstance(root, (bool, np.bool_)):
+                raise ValueError("root must be an integer cell index or boolean mask of length N, not a scalar bool.")
             if isinstance(root, (int, np.integer)):
                 if int(root) < 0 or int(root) >= N:
                     raise ValueError(f"root index {int(root)} out of bounds for N={N} cells.")
             else:
-                rm = np.asarray(root, dtype=bool)
-                if rm.shape != (N,) or not np.any(rm):
+                rm_raw = np.asarray(root)
+                if rm_raw.dtype != np.bool_:
+                    raise ValueError("Array root must be a boolean mask (dtype=bool) of shape (N,), or pass a scalar integer cell index.")
+                if rm_raw.shape != (N,) or not np.any(rm_raw):
                     raise ValueError(f"root boolean mask must have shape ({N},) with at least one True entry.")
         if time_labels is not None:
             tl = np.asarray(time_labels, dtype=np.float64)
-            if tl.shape != (N,) or not np.any(np.isfinite(tl)):
-                raise ValueError(f"time_labels must have shape ({N},) with finite values.")
+            if tl.shape != (N,) or np.any(np.isinf(tl)) or not np.any(np.isfinite(tl)):
+                raise ValueError(f"time_labels must have shape ({N},) with finite values (no Inf).")
+        if counts is not None and counts.shape[0] != N:
+            raise ValueError(f"counts row count ({counts.shape[0]}) does not match N={N}.")
         if potency_prior is not None:
             pp = np.asarray(potency_prior, dtype=np.float64)
             if pp.shape != (N,) or not np.all(np.isfinite(pp)):
@@ -220,7 +226,7 @@ class Rheon:
             Zc = comp["Z_c"]
             Dc = np.sqrt(np.maximum(comp["D2_c"], 0.0))
 
-            h1 = weighted_rips_h1(Zc, Dc, comp["eps_c"], comp["d_c"], seed=self.random_state + comp["cid"])
+            h1 = weighted_rips_h1(Zc, Dc, comp["eps_c"], comp["d_c"], seed=self.random_state + comp["cid"], adj_local=comp.get("adj_local_c"))
 
             comp_has_flux = False
             omega_c = None
@@ -248,12 +254,25 @@ class Rheon:
                 _X_st = X[_rng_st.choice(cell_c, size=16384, replace=False)]
             else:
                 _X_st = X[cell_c]
-            st = test_component_static_null(
-                _X_st, comp,
-                has_significant_h1=(h1["n_cycles"] > 0),
-                has_significant_flux=comp_has_flux,
-                seed=self.random_state + comp["cid"],
-            )
+            has_explicit_root_c = False
+            if root is not None:
+                if isinstance(root, (int, np.integer)):
+                    has_explicit_root_c = bool(np.any(cell_c == int(root)))
+                else:
+                    rm_bool = np.asarray(root, dtype=bool)
+                    has_explicit_root_c = bool(np.any(rm_bool[cell_c]))
+
+            # If the component has no signal subspace (op_one is None / rank-0 pure noise), it MUST abstain cleanly
+            # even when an explicit root= is supplied (preventing NoneType crashes on pure-noise/constant inputs).
+            if comp["op_one"] is None:
+                st = {"is_static": True, "reason": "mp_isotropic_noise", "delta_bic": -10.0}
+            else:
+                st = test_component_static_null(
+                    _X_st, comp,
+                    has_significant_h1=(h1["n_cycles"] > 0),
+                    has_significant_flux=(comp_has_flux or has_explicit_root_c),
+                    seed=self.random_state + comp["cid"],
+                )
             if st["is_static"]:
                 self.static_lm_[lm_c] = True
                 self.components_.append({
@@ -300,8 +319,8 @@ class Rheon:
                     core_mask = np.zeros(Mc, dtype=bool)
 
             vp = vamp_polar_and_tips(
-                P_c, pi_c, op_one, D_geo_c, comp["K_c"], has_h1, core_mask,
-                adj_local=comp.get("adj_local_c"),
+                P_c, pi_c, op_one, D_geo_c, comp["K_c"], Zc, comp["eps_c"], has_h1, core_mask,
+                adj_local=comp.get("adj_local_c"), edge_mask=edge_mask_c, edge_len=edge_len_c,
             )
 
             # Pure periodic cycle
@@ -346,11 +365,17 @@ class Rheon:
                                 explicit_root_lm = int(pos[0])
                                 break
 
+            def _exclude_root_tips(r_lm: int) -> list[int]:
+                # Exclude only tips within the root's own local neighborhood (3x Berry-Harlim diffusion scale)
+                kept = [
+                    t for t in vp["tips"]
+                    if D_geo_c[t, r_lm] >= 3.5 * np.sqrt(comp["eps_c"][t] + comp["eps_c"][r_lm])
+                ]
+                return kept if kept else [int(np.argmax(D_geo_c[r_lm]))]
+
             if explicit_root_lm is not None and not has_h1:
                 roots = [explicit_root_lm]
-                sinks = [t for t in vp["tips"] if D_geo_c[t, explicit_root_lm] >= 0.20 * vp["diam"]]
-                if not sinks:
-                    sinks = [int(np.argmax(D_geo_c[explicit_root_lm]))]
+                sinks = _exclude_root_tips(explicit_root_lm)
                 orient_ok = True
             elif has_time and comp_has_flux and not has_h1:
                 rhos_c = wfr["rhos"][:, lm_c]
@@ -359,12 +384,12 @@ class Rheon:
                 orient_ok = True
             else:
                 pot_c = None if explicit_pot_lm is None else explicit_pot_lm[lm_c]
-                if pot_c is None and omega_c is None and not has_h1 and len(vp["tips"]) >= 3:
-                    hub = vp["green_center"]
+                if pot_c is None and omega_c is None and not has_h1 and (len(vp["tips"]) >= 3 or comp["d_c"] > 2.5):
+                    # Unlabeled multi-dimensional developmental manifold: exact 1-step Coifman-Lafon
+                    # diffusion-tensor rank origin argmax_a exp(H_vN(Gamma(z, z)_a))!
+                    hub = vp["tensor_origin"]
                     roots = [hub]
-                    sinks = [t for t in vp["tips"] if D_geo_c[t, hub] >= 0.20 * vp["diam"]]
-                    if not sinks:
-                        sinks = vp["tips"]
+                    sinks = _exclude_root_tips(hub)
                     orient_ok = False
                 else:
                     # Use optional Shannon transcriptional entropy tie-breaker on symmetric 2-pole snapshots
