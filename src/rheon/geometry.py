@@ -1,5 +1,5 @@
 """
-Canonical mesoscopic geometry engine for Rheon v0.3.0.
+Canonical mesoscopic geometry engine for Rheon v0.4.0.
 
 Provides O(N * M) streaming CPU and CUDA primitives with zero tuning knobs:
 - Chunked float64 centering + RMS scale normalization

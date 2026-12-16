@@ -1,4 +1,4 @@
-"""Comprehensive unit, invariance, statistical-null, and CUDA parity test suite for Rheon v0.3.0."""
+"""Comprehensive unit, invariance, statistical-null, and CUDA parity test suite for Rheon v0.4.0."""
 from __future__ import annotations
 import numpy as np
 import pytest
@@ -290,7 +290,7 @@ def test_sinkhorn_blas_exact_parity_with_log_domain():
         r = np.bincount(a_lm[t_lab[cell_c] == tv], minlength=M).astype(np.float64)
         rhos[k] = np.maximum(r, 1e-12); rhos[k] /= rhos[k].sum()
     res = solve_unbalanced_wfr_timecourse(rhos, uniq_t, Dc, comp["K_c"], comp["mass_c"], comp["eps_c"], comp["d_c"])
-    C = Dc ** 2
+    C = res["D_geo"] ** 2
     eps_bar = float(np.average(comp["eps_c"], weights=comp["mass_c"]))
     eps_ent = 2.0 * eps_bar
     tau_fr = res["delta_lms"] ** 2
@@ -360,3 +360,45 @@ def test_timecourse_preserves_isolated_static_cluster_and_anndata_no_silent_coun
     m_direct = Rheon(device="cpu", random_state=0).fit(X_traj)
     _, m_ad = embed_anndata(ad, use_rep="X_pca", embedding_key=None, device="cpu", random_state=0)
     assert np.allclose(m_direct.pseudotime_, m_ad.pseudotime_, equal_nan=True)
+
+
+def test_v040_bobrowski_kahle_blob_calibration_and_long_tail_lollipop():
+    """Self-scaled Bobrowski-Kahle 2-D H^1 null produces zero false cycles on contractible blobs while preserving long-tail rings."""
+    rng = np.random.default_rng(19)
+    # 1. Contractible blobs with explicit root=0 so H^1 always runs (5-D Gaussian, 3-D cube, 4-D ball, 2-D disk)
+    g4 = rng.standard_normal((1200, 4))
+    Z_4ball = (g4 / np.linalg.norm(g4, axis=1, keepdims=True)) * (rng.uniform(0.0, 1.0, (1200, 1)) ** 0.25)
+    for Z_blob in [
+        rng.standard_normal((1200, 5)),
+        rng.uniform(-1.0, 1.0, (1200, 3)),
+        Z_4ball,
+    ]:
+        m_b = Rheon(device="cpu", random_state=0).fit(_embed(Z_blob, 30, rng, 0.03), root=0)
+        assert m_b.n_cycles_ == 0
+
+    # 2. Ring with a long tail (L = 4x radius) still detects the cycle cleanly!
+    th = rng.uniform(0.0, 2 * np.pi, 1200)
+    Z_tail = np.vstack([
+        np.column_stack([np.cos(th) - 1.0, np.sin(th)]),
+        np.column_stack([rng.uniform(0.0, 4.0, 1000), rng.normal(0.0, 0.05, 1000)]),
+    ])
+    m_t = Rheon(device="cpu", random_state=0).fit(_embed(Z_tail, 30, rng, 0.04))
+    assert m_t.n_cycles_ == 1 and _phase_corr(th, m_t.cyclic_phase_[:1200]) > 0.90
+
+
+def test_v040_disjoint_leap_two_fate_and_diamond_recovery():
+    """Unified inter-slice geodesic WFR, within-slice Morse modes, and spectral resolvent recover disjoint leaps and diamonds."""
+    rng = np.random.default_rng(14)
+    Z0 = np.column_stack([rng.uniform(0.0, 0.5, 500), rng.normal(0.0, 0.06, 500)])
+    Z1a = np.column_stack([rng.uniform(2.0, 2.5, 300), 1.5 + rng.normal(0.0, 0.06, 300)])
+    Z1b = np.column_stack([rng.uniform(2.0, 2.5, 300), -1.5 + rng.normal(0.0, 0.06, 300)])
+    Z2a = np.column_stack([rng.uniform(4.0, 4.5, 300), 2.5 + rng.normal(0.0, 0.06, 300)])
+    Z2b = np.column_stack([rng.uniform(4.0, 4.5, 300), -2.5 + rng.normal(0.0, 0.06, 300)])
+    Z = np.vstack([Z0, Z1a, Z1b, Z2a, Z2b])
+    tl = np.concatenate([np.zeros(500), np.ones(600), np.full(600, 2.0)])
+    m = Rheon(device="cpu", random_state=0).fit(_embed(Z, 30, rng, 0.04), time_labels=tl)
+    assert not m.abstained_ and m.n_roots_ == 1 and m.n_terminals_ == 2
+    assert float(spearmanr(Z[:, 0], m.pseudotime_)[0]) > 0.88
+    p_a = float(m.fate_probs_[1100:1400, 0].mean())
+    p_b = float(m.fate_probs_[1400:1700, 0].mean())
+    assert abs(p_a - p_b) > 0.85

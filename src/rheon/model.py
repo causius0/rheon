@@ -470,6 +470,7 @@ class Rheon:
                 P_c, pi_c, D_geo_c, edge_mask_c, edge_len_c, roots, sinks, Zc,
                 t_mean_lm=t_mean_c if (has_time and comp_has_flux) else None,
                 D_cost_geo=wfr["D_geo"][np.ix_(lm_c, lm_c)] if (has_time and comp_has_flux and wfr is not None) else None,
+                op_local=op_one,
             )
             self.phi_lm_[lm_c] = tpt["pseudotime"]
             self.entropy_lm_[lm_c] = tpt["fate_entropy"]

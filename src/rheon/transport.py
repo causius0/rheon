@@ -1,6 +1,6 @@
 """
 Geodesic Entropic Unbalanced Transport (WFR / Schrodinger Bridge) and
-Velocity Prior Calibration for Rheon v0.3.0.
+Velocity Prior Calibration for Rheon v0.4.0.
 """
 from __future__ import annotations
 from typing import Optional
@@ -46,12 +46,10 @@ def solve_unbalanced_wfr_timecourse(
 ) -> dict:
     """
     Chizat-stabilized BLAS + exact log-domain fallback Geodesic Entropic Unbalanced Transport
-    across T >= 2 timepoints. Uses a single squared-Euclidean ground cost
-    C = D_ZZ^2 in denoised manifold space and the mesh-invariant Liero-Mielke-Savare length scale delta_* = (1/pi)*sqrt(2*d/mu_1).
+    across T >= 2 timepoints. Uses a single unified inter-slice manifold-geodesic ground cost
+    C = D_wfr^2 and the mesh-invariant Liero-Mielke-Savare length scale delta_* = (1/pi)*sqrt(2*d/mu_1).
     """
     T, M = rhos.shape
-    _, _, D_geo = sparse_local_graph(D_ZZ, K_sym, adj_local=adj_local)
-
     eps_bar = float(np.average(eps_a, weights=mass))
     mst_max = float(minimum_spanning_tree(D_ZZ).max())
     eps_bridge = max(eps_bar, (mst_max ** 2) / (4.0 * np.log(max(M, 2))))
@@ -76,8 +74,27 @@ def solve_unbalanced_wfr_timecourse(
     mu1_glob = max(float((1.0 - ev1[1]) / max(eps_bridge, 1e-12)) if len(ev1) > 1 else 1.0, 1e-6)
     delta_lms = float((1.0 / np.pi) * np.sqrt(2.0 * d_global / mu1_glob))
 
-    # Single unified squared-Euclidean WFR ground cost in denoised manifold space (zero disjoint metric cliff!)
-    C_cost = D_ZZ ** 2
+    # Unified inter-slice manifold-geodesic WFR ground cost C = D_wfr^2 (zero is_disjoint cliff!):
+    # Local manifold edges preserve curved geodesic arms, while direct nearest-neighbor inter-slice
+    # links between consecutive timepoints (t_k -> t_{k+1}) connect separated temporal islands symmetrically.
+    adj_loc = K_sym >= np.exp(-2.0)
+    np.fill_diagonal(adj_loc, False)
+    adj_wfr = adj_loc.copy()
+    for k in range(T - 1):
+        src_m = np.where(rhos[k] > 1e-9)[0]
+        dst_m = np.where(rhos[k + 1] > 1e-9)[0]
+        if len(src_m) > 0 and len(dst_m) > 0:
+            D_sd = D_ZZ[np.ix_(src_m, dst_m)]
+            for idx_i, a in enumerate(src_m):
+                b = int(dst_m[int(np.argmin(D_sd[idx_i]))])
+                adj_wfr[a, b] = adj_wfr[b, a] = True
+            for idx_j, b in enumerate(dst_m):
+                a = int(src_m[int(np.argmin(D_sd[:, idx_j]))])
+                adj_wfr[a, b] = adj_wfr[b, a] = True
+    mst_wfr = minimum_spanning_tree(D_ZZ).toarray() > 0
+    adj_wfr = adj_wfr | mst_wfr | mst_wfr.T
+    D_wfr = shortest_path(sp.csr_matrix(np.where(adj_wfr, D_ZZ, 0.0)), directed=False)
+    C_cost = D_wfr ** 2
     eps_ent = 2.0 * eps_bar
     tau_fr = delta_lms ** 2
 
@@ -211,7 +228,7 @@ def solve_unbalanced_wfr_timecourse(
     return {
         "Pi_total": Pi_total, "J_wfr": J_wfr, "omega": omega,
         "growth_lm": growth_lm, "div_J": div_J, "t_mean_lm": t_mean_lm,
-        "rhos": rhos, "uniq_t": uniq_t, "D_geo": D_geo,
+        "rhos": rhos, "uniq_t": uniq_t, "D_geo": D_wfr,
         "delta_lms": delta_lms, "eps_bridge": eps_bridge,
         "P_bridge": P1, "P_fwd": P_fwd,
     }
@@ -238,6 +255,7 @@ def find_timecourse_roots_and_sinks(
     P_sm /= np.maximum(P_sm.sum(axis=1, keepdims=True), 1e-30)
 
     sep_spec = 0.5 * float(delta_lms) if (delta_lms is not None and delta_lms > 0.0) else 0.0
+    D_loc_graph = shortest_path(sp.csr_matrix(np.where(adj_t, D_ZZ, 0.0)), directed=False)
 
     def _find_modes(rho_vec: np.ndarray) -> list[int]:
         rho_sm = rho_vec.copy()
@@ -249,13 +267,13 @@ def find_timecourse_roots_and_sinks(
         for a in cand_peaks:
             if prom_r[a] < 0.05 * rho_max:
                 continue
-            if any(D_ZZ[a, b] < max(sep_spec, 3.0 * np.sqrt(eps_a[a] + eps_a[b])) for b in modes):
+            if any(D_loc_graph[a, b] < max(sep_spec, 3.0 * np.sqrt(eps_a[a] + eps_a[b])) for b in modes):
                 continue
             modes.append(a)
         return modes if modes else [int(np.argmax(rho_sm))]
 
     roots = _find_modes(rhos[0])
-    sinks = [s for s in _find_modes(rhos[-1]) if all(D_ZZ[s, r] >= max(sep_spec, 3.0 * np.sqrt(eps_a[s] + eps_a[r])) for r in roots)]
+    sinks = [s for s in _find_modes(rhos[-1]) if all(D_loc_graph[s, r] >= max(sep_spec, 3.0 * np.sqrt(eps_a[s] + eps_a[r])) for r in roots)]
     if not sinks:
         sinks = [int(np.argmax(np.min(D_ZZ[:, roots], axis=1) * rhos[-1]))]
     return roots, sinks

@@ -2,7 +2,7 @@
 Neumann Heat-Kernel Reflection & 0-D Morse Persistence Tip Discovery,
 2-Step Smoothed Coifman-Lafon Diffusion-Tensor Unrooted Origin,
 Arm-Length-Invariant Gromov-Product Committed Cores, Exact M-Matrix TPT Committors,
-and Hodge-Integrated Reactive Arc-Length Pseudotime for Rheon v0.3.0.
+and Hodge-Integrated Reactive Arc-Length Pseudotime for Rheon v0.4.0.
 """
 from __future__ import annotations
 from typing import Optional
@@ -224,6 +224,7 @@ def solve_tpt_and_pseudotime(
     Zc: np.ndarray,
     t_mean_lm: Optional[np.ndarray] = None,
     D_cost_geo: Optional[np.ndarray] = None,
+    op_local: Optional[dict] = None,
 ) -> dict:
     """
     Unified Non-Equilibrium Transition Path Theory (TPT) forward committors with
@@ -302,6 +303,8 @@ def solve_tpt_and_pseudotime(
         Q_ii = sp.csr_matrix(-Q[np.ix_(interior, interior)] + 1e-12 * np.eye(len(interior)))
         q_plus_tot[interior] = np.clip(spsolve(Q_ii, Q[np.ix_(interior, np.where(sink_tip_mask)[0])].sum(axis=1)), 0.0, 1.0)
         Q_rev = (pi[:, None] * Q).T / np.maximum(pi[:, None], 1e-30)
+        np.fill_diagonal(Q_rev, 0.0)
+        np.fill_diagonal(Q_rev, -Q_rev.sum(axis=1))
         Qr_ii = sp.csr_matrix(-Q_rev[np.ix_(interior, interior)] + 1e-12 * np.eye(len(interior)))
         q_minus[interior] = np.clip(spsolve(Qr_ii, Q_rev[np.ix_(interior, np.where(root_mask)[0])].sum(axis=1)), 0.0, 1.0)
     J_raw = pi[:, None] * q_minus[:, None] * P * q_plus_tot[None, :]
@@ -317,14 +320,30 @@ def solve_tpt_and_pseudotime(
         ell = edge_len[u_idx, v_idx]
         w_e = 1.0 / np.maximum(ell ** 2, 1e-12)
         if t_mean_lm is not None:
-            # Smooth tanh-weighted reactive current direction (zero hard 1e-2 / 1e-4 three-tier cutoff!)
+            # Canonical spectral resolvent (I + L / mu_1)^{-1} t_mean_lm smooths discrete time slabs
+            # into a continuous progression along the manifold, blended with exact reactive current J_net
+            if op_local is not None and "psi" in op_local and "mu" in op_local and len(op_local["mu"]) >= 2:
+                psi_l = op_local["psi"]
+                mu_l = np.asarray(op_local["mu"], dtype=np.float64)
+                pi_l = np.asarray(op_local["pi"], dtype=np.float64)
+                mu1_l = max(float(mu_l[1]), 1e-12)
+                coeffs_t = (psi_l.T * pi_l[None, :]) @ t_mean_lm
+                t_smooth = psi_l @ (coeffs_t / (1.0 + mu_l / mu1_l))
+            else:
+                t_smooth = t_mean_lm
             j_uv = J_net[u_idx, v_idx]
-            j_scale = float(np.std(j_uv)) + 1e-12
-            dt_uv = t_mean_lm[v_idx] - t_mean_lm[u_idx]
-            dt_scale = float(np.std(dt_uv)) + 1e-12
+            j_nz = np.abs(j_uv[np.abs(j_uv) > 1e-12])
+            j_scale = float(np.median(j_nz)) if len(j_nz) > 0 else 1.0
+            dt_uv = t_smooth[v_idx] - t_smooth[u_idx]
+            dt_nz = np.abs(dt_uv[np.abs(dt_uv) > 1e-12])
+            dt_scale = float(np.median(dt_nz)) if len(dt_nz) > 0 else 1.0
             dg_uv = d_from_root[v_idx] - d_from_root[u_idx]
             dg_scale = float(np.std(dg_uv)) + 1e-12
-            sgn = np.sign(np.tanh(j_uv / j_scale) + 0.25 * np.tanh(dt_uv / dt_scale) + 0.05 * np.tanh(dg_uv / dg_scale))
+            sgn = np.sign(
+                np.tanh(dt_uv / dt_scale)
+                + 0.5 * np.tanh(j_uv / j_scale)
+                + 0.05 * np.tanh(dg_uv / dg_scale)
+            )
         else:
             sgn = np.sign(d_from_root[v_idx] - d_from_root[u_idx])
         target = sgn * ell
