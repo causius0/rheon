@@ -252,7 +252,14 @@ def find_timecourse_roots_and_sinks(
     K_loc = np.exp(-(D_ZZ ** 2) / (4.0 * np.maximum(eps_geom, 1e-12)))
     adj_t = (K_loc >= np.exp(-2.0)) & (~np.eye(M, dtype=bool))
     P_sm = np.where(adj_t, K_loc, 0.0)
-    P_sm /= np.maximum(P_sm.sum(axis=1, keepdims=True), 1e-30)
+    row_s = P_sm.sum(axis=1, keepdims=True)
+    zero_deg = row_s[:, 0] <= 1e-30
+    if np.any(zero_deg):
+        # Preserve mass on degree-0 isolated landmarks rather than zeroing density
+        idx_z = np.where(zero_deg)[0]
+        P_sm[idx_z, idx_z] = 1.0
+        row_s = P_sm.sum(axis=1, keepdims=True)
+    P_sm /= np.maximum(row_s, 1e-30)
 
     sep_spec = 0.5 * float(delta_lms) if (delta_lms is not None and delta_lms > 0.0) else 0.0
     D_loc_graph = shortest_path(sp.csr_matrix(np.where(adj_t, D_ZZ, 0.0)), directed=False)

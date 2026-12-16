@@ -125,7 +125,8 @@ def weighted_rips_h1(
 
         coc = cocycles1[j]
         coc_max_d = max([float(D_wr[int(row[0]), int(row[1])]) for row in coc], default=b_j)
-        r_mid = float(min(max(b_j * 1.05, coc_max_d * 1.01), np.sqrt(b_j * d_j)))
+        hi_r = max(np.sqrt(b_j * d_j), min(coc_max_d * 1.01, 0.99 * d_j)) if d_j > b_j else d_j
+        r_mid = float(min(max(b_j * 1.05, coc_max_d * 1.01), hi_r))
         edges_u, edges_v = np.where((D_wr <= r_mid) & (np.triu(np.ones((Ms, Ms), dtype=bool), k=1)))
         if len(edges_u) < 3:
             continue

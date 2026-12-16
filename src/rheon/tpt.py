@@ -236,6 +236,7 @@ def solve_tpt_and_pseudotime(
     t_mean_lm: Optional[np.ndarray] = None,
     D_cost_geo: Optional[np.ndarray] = None,
     op_local: Optional[dict] = None,
+    branch_offset: int = 0,
 ) -> dict:
     """
     Unified Non-Equilibrium Transition Path Theory (TPT) forward committors with
@@ -383,13 +384,13 @@ def solve_tpt_and_pseudotime(
     P_dir = np.divide(fwd_w, row_s, out=np.eye(Mc), where=row_s > 1e-15)
     v_lm = (P_dir @ Zc) - Zc
 
-    # Branch labels
+    # Branch labels (global 1-indexed fate IDs when branch_offset is provided)
     branch_lm = np.zeros(Mc, dtype=int)
     if K >= 2:
         top_k = np.argmax(fate_probs, axis=1)
         top_p = np.max(fate_probs, axis=1)
         commit_thr = 0.5 * (1.0 + 1.0 / K)
-        branch_lm = np.where(top_p >= commit_thr, top_k + 1, 0)
+        branch_lm = np.where(top_p >= commit_thr, branch_offset + top_k + 1, 0)
 
     return {
         "fate_probs": fate_probs, "fate_entropy": fate_entropy,

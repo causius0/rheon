@@ -49,12 +49,13 @@ def _hodge_harmonic_vs_gradient(
     J_net: np.ndarray,
     coc: dict,
     M_c: int,
-) -> tuple[float, float]:
+) -> tuple[float, float, float]:
     """
     Exact zero-constant Hodge energy decomposition on the cycle cocycle graph:
     compare harmonic circulation energy ||<J, eta_harm>||^2 / ||eta_harm||^2
     against gradient energy ||P_grad(J)||^2. On a true cycle, harmonic flow dominates;
     on a convergent diamond (acyclic parallel flow around a hole), gradient flow dominates!
+    Also returns signed circulation <J, eta_harm> for flow-consistent phase orientation.
     """
     eu = coc["edges_u"]
     ev = coc["edges_v"]
@@ -62,11 +63,12 @@ def _hodge_harmonic_vs_gradient(
     eta = coc["eta_e"]
     n_e = len(eu)
     if n_e == 0:
-        return 0.0, 1.0
+        return 0.0, 1.0, 0.0
     j_e = np.array([J_net[sub_i[u], sub_i[v]] for u, v in zip(eu, ev)], dtype=np.float64)
     # Exact projection onto the 1D harmonic cocycle subspace
     eta_norm2 = float(np.dot(eta, eta)) + 1e-30
-    e_harm = float(np.dot(j_e, eta) ** 2) / eta_norm2
+    circ = float(np.dot(j_e, eta))
+    e_harm = (circ ** 2) / eta_norm2
     # Exact projection onto the gradient subspace im(d_0)
     Ms = len(sub_i)
     rows = np.concatenate([np.arange(n_e), np.arange(n_e)])
@@ -76,7 +78,7 @@ def _hodge_harmonic_vs_gradient(
     phi_j = lsmr(B_sp, j_e, atol=1e-8, btol=1e-8)[0]
     j_grad = phi_j[ev] - phi_j[eu]
     e_grad = float(np.dot(j_grad, j_grad))
-    return e_harm, e_grad
+    return e_harm, e_grad, circ
 
 
 class Rheon:
@@ -276,6 +278,7 @@ class Rheon:
                 comp_list = merged
 
         fate_blocks = []
+        fate_offset = 0
         for comp in comp_list:
             lm_c = comp["lm_idx"]
             cell_c = comp["cell_idx"]
@@ -373,12 +376,19 @@ class Rheon:
                 pi_c = _stationary_dist(P_c, pi_c)
 
             has_h1 = h1["n_cycles"] > 0
+            theta_c = h1["theta"]
+            J_flux_c = None
+            if has_time and comp_has_flux and wfr is not None:
+                J_flux_c = wfr["J_wfr"][np.ix_(lm_c, lm_c)]
+            elif comp_has_flux and omega_c is not None:
+                J_flux_c = comp["K_c"] * omega_c
             # Exact zero-constant Hodge harmonic-vs-gradient energy test (separates convergent diamonds from cycles!)
-            if has_h1 and has_time and comp_has_flux and wfr is not None:
-                J_c = wfr["J_wfr"][np.ix_(lm_c, lm_c)]
-                e_harm, e_grad = _hodge_harmonic_vs_gradient(J_c, h1["cocycles"][0], Mc)
+            if has_h1 and J_flux_c is not None:
+                e_harm, e_grad, circ = _hodge_harmonic_vs_gradient(J_flux_c, h1["cocycles"][0], Mc)
                 if e_grad > e_harm:
                     has_h1 = False
+                elif circ < 0.0 and theta_c is not None:
+                    theta_c = (-theta_c) % (2.0 * np.pi)
 
             core_mask = h1["cycle_core_mask"] if has_h1 else np.zeros(Mc, dtype=bool)
             vp = discover_tips_and_origin(
@@ -389,8 +399,8 @@ class Rheon:
             # Pure cycle iff persistent H^1 is active and zero exiting branch tips exist!
             if has_h1 and len(vp["tips"]) == 0 and not has_explicit_root_c:
                 self.n_cycles_ += h1["n_cycles"]
-                self.theta_lm_[lm_c] = h1["theta"]
-                v_cyc, P_cyc = compute_cyclic_velocity(Zc, h1["theta"], edge_mask_c, edge_len_c, comp["eps_bar"])
+                self.theta_lm_[lm_c] = theta_c
+                v_cyc, P_cyc = compute_cyclic_velocity(Zc, theta_c, edge_mask_c, edge_len_c, comp["eps_bar"])
                 self.vel_lm_den_[lm_c] = v_cyc
                 self.P_dir_lm_[np.ix_(lm_c, lm_c)] = P_cyc
                 self.components_.append({
@@ -445,8 +455,19 @@ class Rheon:
                 sinks = _exclude_root_tips(explicit_root_lm)
                 orient_ok = True
             elif has_time and comp_has_flux and not has_h1 and wfr is not None:
-                rhos_c = wfr["rhos"][:, lm_c]
-                rhos_c = rhos_c / np.maximum(rhos_c.sum(axis=1, keepdims=True), 1e-15)
+                tl_c = np.asarray(time_labels, dtype=np.float64)[cell_c]
+                fin_tl_c = tl_c[np.isfinite(tl_c)]
+                uniq_t_all = wfr["uniq_t"]
+                active_t_mask = np.isin(uniq_t_all, np.unique(fin_tl_c)) if len(fin_tl_c) > 0 else np.ones(len(uniq_t_all), dtype=bool)
+                if np.sum(active_t_mask) < 2:
+                    active_t_mask = np.ones(len(uniq_t_all), dtype=bool)
+                rhos_c = wfr["rhos"][np.ix_(active_t_mask, lm_c)]
+                row_sums_c = rhos_c.sum(axis=1, keepdims=True)
+                valid_rows = row_sums_c[:, 0] > 1e-12
+                if np.sum(valid_rows) >= 2:
+                    rhos_c = rhos_c[valid_rows] / row_sums_c[valid_rows]
+                else:
+                    rhos_c = rhos_c / np.maximum(row_sums_c, 1e-15)
                 delta_lms_c = float((1.0 / np.pi) * np.sqrt(2.0 * comp["d_c"] / max(comp["mu1"], 1e-6)))
                 roots, sinks = find_timecourse_roots_and_sinks(rhos_c, Dc, comp["eps_c"], delta_lms=delta_lms_c)
                 orient_ok = True
@@ -471,7 +492,9 @@ class Rheon:
                 t_mean_lm=t_mean_c if (has_time and comp_has_flux) else None,
                 D_cost_geo=wfr["D_geo"][np.ix_(lm_c, lm_c)] if (has_time and comp_has_flux and wfr is not None) else None,
                 op_local=op_one,
+                branch_offset=fate_offset,
             )
+            fate_offset += tpt["fate_probs"].shape[1]
             self.phi_lm_[lm_c] = tpt["pseudotime"]
             self.entropy_lm_[lm_c] = tpt["fate_entropy"]
             self.vel_lm_den_[lm_c] = tpt["velocity_lm"]
@@ -480,8 +503,8 @@ class Rheon:
 
             if has_h1:
                 self.n_cycles_ += h1["n_cycles"]
-                self.theta_lm_[lm_c[core_mask]] = h1["theta"][core_mask]
-                v_cyc, P_cyc = compute_cyclic_velocity(Zc, h1["theta"], edge_mask_c, edge_len_c, comp["eps_bar"])
+                self.theta_lm_[lm_c[core_mask]] = theta_c[core_mask]
+                v_cyc, P_cyc = compute_cyclic_velocity(Zc, theta_c, edge_mask_c, edge_len_c, comp["eps_bar"])
                 self.vel_lm_den_[lm_c[core_mask]] = v_cyc[core_mask]
                 for loc_i in np.where(core_mask)[0]:
                     self.P_dir_lm_[lm_c[loc_i], lm_c] = P_cyc[loc_i]
@@ -536,6 +559,7 @@ class Rheon:
         self.growth_rate_ = lifted["growth_rate"]
         self.velocity_ = lifted["velocity"]
         self.is_static_ = lifted["is_static_prob"] > 0.5
+        self.velocity_[self.is_static_] = 0.0
         self.branch_labels_ = self.branch_lm_[sub["argmax_lm"]]
         self.abstained_ = bool(np.all(self.is_static_))
         self.roots_ = np.array([sub["lm_idx"][r] for r in self.roots_lm_], dtype=int)
@@ -619,6 +643,9 @@ class Rheon:
         ranks = np.searchsorted(z_ref, z_new, side="right")
         p_id = (1.0 + ranks) / (float(len(z_ref)) + 1.0)
         branch_new = self.branch_lm_[lifted["argmax_lm"]]
+        is_static_new = lifted["is_static_prob"] > 0.5
+        vel_new = lifted["velocity"]
+        vel_new[is_static_new] = 0.0
 
         return {
             "pseudotime": lifted["pseudotime"],
@@ -626,8 +653,8 @@ class Rheon:
             "fate_probs": lifted["fate_probs"],
             "fate_entropy": lifted["fate_entropy"],
             "growth_rate": lifted["growth_rate"],
-            "velocity": lifted["velocity"],
-            "is_static": lifted["is_static_prob"] > 0.5,
+            "velocity": vel_new,
+            "is_static": is_static_new,
             "branch_labels": branch_new,
             "p_id": p_id,
         }
