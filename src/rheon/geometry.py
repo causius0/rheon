@@ -1,5 +1,5 @@
 """
-Canonical mesoscopic geometry engine for Rheon v0.4.0.
+Canonical mesoscopic geometry engine for Rheon v0.4.1.
 
 Provides O(N * M) streaming CPU and CUDA primitives with zero tuning knobs:
 - Chunked float64 centering + RMS scale normalization
@@ -104,38 +104,42 @@ def gavish_donoho_denoise(
             "s": s, "r_gd": 0, "sigma_mp2": 0.0, "tau_gd": 0.0,
         }
 
-    # Exact Gavish-Donoho bulk edge over all min(m, n) singular values.
-    # Numerical zero-noise guard (s_med <= 1e-12 * s_top): sigma_mp -> 0 and tau_gd -> 0 continuously,
-    # retaining all nonzero signal directions with shrink = 1.0.
-    beta = float(min(m, n)) / float(max(m, n))
-    s_med = float(np.median(s))
-    if s_med <= 1e-12 * s_top:
-        r_gd = int(np.sum(s > 1e-12 * s_top))
-        V_r = V[:, :r_gd]
-        shrink = np.ones(r_gd, dtype=np.float64)
+    # Restrict to the exact nonzero-variance support subspace first (making zero-column padding
+    # an exact isometry with bit-identical output!).
+    nz_mask = s > 1e-12 * s_top
+    s_nz = s[nz_mask]
+    r_nz = int(len(s_nz))
+    if r_nz == 0:
+        return {
+            "X_den": np.zeros((N, 1), dtype=np.float64),
+            "mean": mean, "rms_scale": rms_scale, "V_r": np.eye(D, 1), "shrink": np.zeros(1),
+            "s": s, "r_gd": 0, "sigma_mp2": 0.0, "tau_gd": 0.0,
+        }
+
+    # Exact Gavish-Donoho bulk edge over the nonzero support singular values s_nz.
+    beta = float(min(m, r_nz)) / float(max(m, r_nz))
+    s_med = float(np.median(s_nz))
+    omega = gavish_donoho_omega(beta)
+    tau_gd = omega * s_med
+    r_gd = int(np.sum(s_nz > tau_gd))
+    mu_b = marchenko_pastur_median_approx(beta)
+    sigma_mp = s_med / (np.sqrt(max(m, r_nz) * mu_b) + 1e-12)
+    sigma_mp2 = float(sigma_mp ** 2)
+
+    if r_gd == 0:
+        # No low-rank covariance spikes above the isotropic Marchenko-Pastur bulk:
+        # retain all r_nz support directions unshrunk and let the single unified Schwarz BIC
+        # Gaussian-null law in test_component_static_null govern abstention identically on all paths.
+        V_r = V[:, :r_nz]
+        shrink = np.ones(r_nz, dtype=np.float64)
         proj = V_r / rms_scale
         X_den = _project_linear_streaming(X, mean, proj, device=device)
         return {
             "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": V_r, "shrink": shrink,
-            "s": s, "r_gd": r_gd, "sigma_mp2": 0.0, "tau_gd": 0.0,
+            "s": s, "r_gd": r_nz, "sigma_mp2": 0.0, "tau_gd": float(tau_gd),
         }
 
-    omega = gavish_donoho_omega(beta)
-    tau_gd = omega * s_med
-    r_gd = int(np.sum(s > tau_gd))
-    mu_b = marchenko_pastur_median_approx(beta)
-    sigma_mp = s_med / (np.sqrt(max(m, n) * mu_b) + 1e-12)
-    sigma_mp2 = float(sigma_mp ** 2)
-
-    if r_gd == 0:
-        proj = (np.eye(D) / rms_scale).astype(np.float32 if N > 50000 else np.float64)
-        X_den = _project_linear_streaming(X, mean, proj, device=device)
-        return {
-            "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": np.eye(D), "shrink": np.ones(D),
-            "s": s, "r_gd": 0, "sigma_mp2": sigma_mp2, "tau_gd": float(tau_gd),
-        }
-
-    n_big = float(max(m, n))
+    n_big = float(max(m, r_nz))
     y = s[:r_gd] / (np.sqrt(n_big) * sigma_mp + 1e-12)
     disc = np.maximum((y ** 2 - beta - 1.0) ** 2 - 4.0 * beta, 0.0)
     y_shrunk = np.sqrt(disc) / (y + 1e-12)
@@ -156,18 +160,14 @@ def _project_linear_streaming(X: np.ndarray, mean: np.ndarray, proj: np.ndarray,
     out_dtype = np.float32 if N > 50000 else np.float64
     out = np.empty((N, r), dtype=out_dtype)
     if device == "cuda" and _HAS_TORCH and N >= 16384:
-        mean_t = torch.as_tensor(mean, dtype=torch.float32, device="cuda")
-        proj_t = torch.as_tensor(proj, dtype=torch.float32, device="cuda")
-        chunk = 131072
+        t_dtype = torch.float32 if N > 50000 else torch.float64
+        proj_t = torch.as_tensor(proj, dtype=t_dtype, device="cuda")
+        chunk = 131072 if N > 50000 else 65536
         with torch.no_grad():
             for s0 in range(0, N, chunk):
                 s1 = min(N, s0 + chunk)
-                if X.dtype == np.float64:
-                    xb_c = (X[s0:s1] - mean).astype(np.float32, copy=False)
-                    yb = torch.as_tensor(xb_c, dtype=torch.float32, device="cuda") @ proj_t
-                else:
-                    xb = torch.as_tensor(X[s0:s1], dtype=torch.float32, device="cuda")
-                    yb = (xb - mean_t) @ proj_t
+                xb_c = (np.asarray(X[s0:s1], dtype=np.float64) - mean).astype(out_dtype, copy=False)
+                yb = torch.as_tensor(xb_c, dtype=t_dtype, device="cuda") @ proj_t
                 out[s0:s1] = yb.cpu().numpy().astype(out_dtype, copy=False)
         return out
     chunk = 65536
@@ -267,29 +267,36 @@ def select_rpcholesky_landmarks(
 
     if device == "cuda" and _HAS_TORCH:
         with torch.no_grad():
-            X_t = torch.as_tensor(X_den, dtype=torch.float32, device="cuda")
+            t_dtype = torch.float32 if N > 50000 else torch.float64
+            X_t = torch.as_tensor(X_den, dtype=t_dtype, device="cuda")
             x_norm2 = (X_t * X_t).sum(dim=1)
-            diag_res = torch.ones(N, dtype=torch.float32, device="cuda")
-            F = torch.empty((N, cap), dtype=torch.float32, device="cuda")
+            diag_res = torch.ones(N, dtype=t_dtype, device="cuda")
+            F = torch.empty((N, cap), dtype=t_dtype, device="cuda")
             chosen = np.empty(cap, dtype=int)
             m = 0
             block = 16
             next_check = 64
             prev_deff = 0.0
             prev_m = 0
-            g_cuda = torch.Generator(device="cuda")
-            g_cuda.manual_seed(int(seed) & 0x7FFFFFFF)
             while m < cap:
-                probs = torch.clamp(diag_res, min=0.0)
+                probs = torch.clamp(diag_res, min=0.0).to(torch.float64)
                 s_p = float(probs.sum().item())
                 if s_p <= 1e-12:
                     break
-                n_pos = int((probs > 0).sum().item())
+                n_pos = int((probs > 0.0).sum().item())
                 if n_pos <= 0:
                     break
                 b_now = min(block, cap - m, n_pos)
-                piv_t = torch.multinomial(probs, num_samples=b_now, replacement=False, generator=g_cuda)
-                piv_np = piv_t.cpu().numpy()
+                # Identical stratified inverse-CDF sampling using the exact same NumPy PCG64 rng as CPU!
+                cdf = torch.cumsum(probs, dim=0)
+                cdf = cdf / cdf[-1]
+                u_np = (np.arange(b_now, dtype=np.float64) + rng.random(b_now)) / b_now
+                u_t = torch.as_tensor(u_np, dtype=torch.float64, device="cuda")
+                cand = torch.clamp(torch.searchsorted(cdf, u_t, right=True), 0, N - 1)
+                p_arr = np.unique(cand.cpu().numpy())
+                if len(p_arr) == 0:
+                    break
+                piv_t = torch.as_tensor(p_arr, dtype=torch.long, device="cuda")
                 P_pts = X_t[piv_t]
                 p_norm2 = x_norm2[piv_t]
                 D2_blk = torch.clamp(x_norm2[:, None] + p_norm2[None, :] - 2.0 * (X_t @ P_pts.T), min=0.0)
@@ -297,8 +304,8 @@ def select_rpcholesky_landmarks(
                 if m > 0:
                     G_blk = G_blk - F[:, :m] @ F[piv_t, :m].T
                 m0 = m
-                for j in range(b_now):
-                    idx_j = int(piv_np[j])
+                for j in range(len(p_arr)):
+                    idx_j = int(p_arr[j])
                     col = G_blk[:, j]
                     if m > m0:
                         col = col - F[:, m0:m] @ F[idx_j, m0:m]
@@ -471,20 +478,21 @@ def nystrom_stream_stats(
 
     if device == "cuda" and _HAS_TORCH:
         with torch.no_grad():
-            Z_t = torch.as_tensor(Z, dtype=torch.float32, device="cuda")
+            t_dtype = torch.float32 if N > 50000 else torch.float64
+            Z_t = torch.as_tensor(Z, dtype=t_dtype, device="cuda")
             z_norm2 = (Z_t * Z_t).sum(dim=1)
-            inv_t = torch.as_tensor(inv_4eps, dtype=torch.float32, device="cuda")
+            inv_t = torch.as_tensor(inv_4eps, dtype=t_dtype, device="cuda")
             mass_t = torch.zeros(M, dtype=torch.float64, device="cuda")
-            pot_t_all = torch.as_tensor(potency, dtype=torch.float32, device="cuda") if potency is not None else None
+            pot_t_all = torch.as_tensor(potency, dtype=t_dtype, device="cuda") if potency is not None else None
             pot_num_t = torch.zeros(M, dtype=torch.float64, device="cuda") if potency is not None else None
             vel_num_t = torch.zeros((M, X_den.shape[1]), dtype=torch.float64, device="cuda") if velocity_den is not None else None
             t_mass_t = torch.zeros((len(uniq_t), M), dtype=torch.float64, device="cuda") if uniq_t is not None else None
             tl_all = np.asarray(time_labels, dtype=np.float64) if time_labels is not None else None
 
-            bs = max(batch_size, 32768)
+            bs = max(batch_size, 32768) if N > 50000 else batch_size
             for s0 in range(0, N, bs):
                 s1 = min(N, s0 + bs)
-                Xb = torch.as_tensor(X_den[s0:s1], dtype=torch.float32, device="cuda")
+                Xb = torch.as_tensor(X_den[s0:s1], dtype=t_dtype, device="cuda")
                 xb_n2 = (Xb * Xb).sum(dim=1)
                 D2 = torch.clamp(xb_n2[:, None] + z_norm2[None, :] - 2.0 * (Xb @ Z_t.T), min=0.0)
                 A = -D2 * inv_t[None, :]
@@ -500,7 +508,7 @@ def nystrom_stream_stats(
                 if pot_num_t is not None and pot_t_all is not None:
                     pot_num_t += (W.T @ pot_t_all[s0:s1]).to(torch.float64)
                 if vel_num_t is not None and velocity_den is not None:
-                    Vb = torch.as_tensor(velocity_den[s0:s1], dtype=torch.float32, device="cuda")
+                    Vb = torch.as_tensor(velocity_den[s0:s1], dtype=t_dtype, device="cuda")
                     vel_num_t += (W.T @ Vb).to(torch.float64)
                 if t_mass_t is not None and tl_all is not None:
                     tb = tl_all[s0:s1]
@@ -598,21 +606,22 @@ def nystrom_lift_streaming(
 
     if device == "cuda" and _HAS_TORCH:
         with torch.no_grad():
-            Z_t = torch.as_tensor(Z, dtype=torch.float32, device="cuda")
+            t_dtype = torch.float32 if N > 50000 else torch.float64
+            Z_t = torch.as_tensor(Z, dtype=t_dtype, device="cuda")
             z_norm2 = (Z_t * Z_t).sum(dim=1)
-            inv_t = torch.as_tensor(inv_4eps, dtype=torch.float32, device="cuda")
-            f1_val_t = {k: torch.as_tensor(v, dtype=torch.float32, device="cuda") for k, v in val_1d.items()}
-            f1_fin_t = {k: torch.as_tensor(fin_1d[k].astype(np.float32), dtype=torch.float32, device="cuda") for k in fields_1d}
-            f2_t = {k: torch.as_tensor(v, dtype=torch.float32, device="cuda") for k, v in fields_2d.items()}
+            inv_t = torch.as_tensor(inv_4eps, dtype=t_dtype, device="cuda")
+            f1_val_t = {k: torch.as_tensor(v, dtype=t_dtype, device="cuda") for k, v in val_1d.items()}
+            f1_fin_t = {k: torch.as_tensor(fin_1d[k], dtype=t_dtype, device="cuda") for k in fields_1d}
+            f2_t = {k: torch.as_tensor(v, dtype=t_dtype, device="cuda") for k, v in fields_2d.items()}
             if theta_lm is not None:
-                sth_t = torch.as_tensor(sin_th, dtype=torch.float32, device="cuda")
-                cth_t = torch.as_tensor(cos_th, dtype=torch.float32, device="cuda")
-                fth_t = torch.as_tensor(fin_th.astype(np.float32), dtype=torch.float32, device="cuda")
+                sth_t = torch.as_tensor(sin_th, dtype=t_dtype, device="cuda")
+                cth_t = torch.as_tensor(cos_th, dtype=t_dtype, device="cuda")
+                fth_t = torch.as_tensor(fin_th, dtype=t_dtype, device="cuda")
 
-            bs = max(batch_size, 32768)
+            bs = max(batch_size, 32768) if N > 50000 else batch_size
             for s0 in range(0, N, bs):
                 s1 = min(N, s0 + bs)
-                Xb = torch.as_tensor(X_den[s0:s1], dtype=torch.float32, device="cuda")
+                Xb = torch.as_tensor(X_den[s0:s1], dtype=t_dtype, device="cuda")
                 xb_n2 = (Xb * Xb).sum(dim=1)
                 D2 = torch.clamp(xb_n2[:, None] + z_norm2[None, :] - 2.0 * (Xb @ Z_t.T), min=0.0)
                 A = -D2 * inv_t[None, :]
@@ -854,8 +863,8 @@ def test_component_static_null(
       - Radial chi^2_r variance statistic        T_R  = (N_c / (8 r^2)) * (Var(||y||^2) - 2r)^2 ~ chi^2_1
       - Exact Schwarz BIC: delta_BIC = (T_JB + T_R) - (2r + 1) * ln(N_c)
 
-    Abstains cleanly (is_static = True) iff r_gd == 0 (Marchenko-Pastur isotropic noise)
-    or delta_BIC <= 0. Zero multi-exit shape ladders or dataset-specific rescue gates.
+    Single unified abstention law across both spike and isotropic-bulk paths:
+    abstains cleanly (is_static = True) iff the component is degenerate or delta_BIC <= 0.
     """
     if has_significant_h1 or has_significant_flux:
         return {"is_static": False, "reason": "h1_or_flux", "delta_bic": 100.0}

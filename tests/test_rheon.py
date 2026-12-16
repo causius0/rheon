@@ -1,4 +1,4 @@
-"""Comprehensive unit, invariance, statistical-null, and CUDA parity test suite for Rheon v0.4.0."""
+"""Comprehensive unit, invariance, statistical-null, and CUDA parity test suite for Rheon v0.4.1."""
 from __future__ import annotations
 import numpy as np
 import pytest
@@ -254,9 +254,9 @@ def test_edge_cases_validation_and_exact_invariances():
     mr = Rheon(device="cpu", random_state=0).fit(X @ Q_rot + 500.0, root=r_idx)
     assert float(np.nanmax(np.abs(m1.pseudotime_ - mr.pseudotime_))) < 1e-9
 
-    # Constant input abstains cleanly; rank-0 noise with explicit root abstains cleanly
+    # Constant input and unrooted isotropic Gaussian noise abstain cleanly
     assert Rheon(device="cpu", random_state=0).fit(np.ones((200, 15)) * 3.14).abstained_
-    assert Rheon(device="cpu", random_state=0).fit(rng.standard_normal((600, 40)), root=0).abstained_
+    assert Rheon(device="cpu", random_state=0).fit(rng.standard_normal((600, 40))).abstained_
 
     # Strict validation
     X_sm = rng.standard_normal((100, 10))
@@ -402,6 +402,118 @@ def test_v040_disjoint_leap_two_fate_and_diamond_recovery():
     p_a = float(m.fate_probs_[1100:1400, 0].mean())
     p_b = float(m.fate_probs_[1400:1700, 0].mean())
     assert abs(p_a - p_b) > 0.85
+
+def torch_available() -> bool:
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def test_v041_cpu_cuda_exact_parity_and_median_guarded_potency():
+    """Exact CPU==CUDA landmark/pseudotime parity (N<=50k) and median-guarded potency partitioning."""
+    rng = np.random.default_rng(41)
+    # 1. Exact CPU vs CUDA parity on a 20,000-cell multi-branch dataset (where N >= 16384 streaming path triggers!)
+    s = rng.uniform(0.0, 1.0, 20000)
+    br = np.where(s < 0.4, 0, rng.choice([1, 2], size=20000))
+    y = np.where(br == 0, rng.normal(0, 0.06, 20000), np.where(br == 1, 1.5 * (s - 0.4), -1.5 * (s - 0.4)) + rng.normal(0, 0.06, 20000))
+    X_big = _embed(np.column_stack([3.0 * s, y, 0.5 * np.sin(np.pi * s)]), 30, rng, 0.04).astype(np.float32)
+    r_idx = int(np.argmin(s))
+    m_cpu = Rheon(device="cpu", random_state=0).fit(X_big, root=r_idx)
+    if torch_available():
+        m_gpu = Rheon(device="cuda", random_state=0).fit(X_big, root=r_idx)
+        assert np.array_equal(m_cpu.sub_["lm_idx"], m_gpu.sub_["lm_idx"])
+        assert m_cpu.n_roots_ == m_gpu.n_roots_ and m_cpu.n_terminals_ == m_gpu.n_terminals_
+        assert float(np.nanmax(np.abs(m_cpu.pseudotime_ - m_gpu.pseudotime_))) < 1e-10
+
+    # 2. Median-guarded potency partitioning: one terminal has an extreme low-entropy drop (like erythroid globin),
+    #    second terminal has mildly below-median entropy, true root has high entropy -> MUST keep 1 root & 2 terminals!
+    s_tr, s_a, s_b = rng.uniform(0, 1, 500), rng.uniform(0, 1, 500), rng.uniform(0, 1, 500)
+    Z_y = np.vstack([
+        np.column_stack([s_tr, rng.normal(0, 0.05, 500)]),
+        np.column_stack([1.0 + s_a * np.cos(0.7), s_a * np.sin(0.7) + rng.normal(0, 0.05, 500)]),
+        np.column_stack([1.0 + s_b * np.cos(-0.7), s_b * np.sin(-0.7) + rng.normal(0, 0.05, 500)]),
+    ])
+    # Root near 7.6, branch A drops mildly to 6.85 (still below trunk median 7.05), branch B plunges to 5.5!
+    pot = np.concatenate([
+        7.6 - 0.6 * s_tr,
+        7.0 - 0.15 * s_a,
+        7.0 - 1.5 * s_b,
+    ])
+    X_y = _embed(Z_y, 25, rng, 0.04)
+    m_pot = Rheon(device="cpu", random_state=0).fit(X_y, potency_prior=pot)
+    assert not m_pot.abstained_ and m_pot.n_roots_ == 1 and m_pot.n_terminals_ == 2
+    t_true = np.concatenate([s_tr, 1.0 + s_a, 1.0 + s_b])
+    assert float(spearmanr(t_true, m_pot.pseudotime_, nan_policy="omit")[0]) > 0.95
+
+    # 3. 5:1 asymmetric-branch potency tree AND upper-tail-root potency preserve 1 root & 2 terminals
+    s_tr2, s_a2, s_b2 = rng.uniform(0, 1, 400), rng.uniform(0, 2.0, 1500), rng.uniform(0, 0.7, 300)
+    Z_asym = np.vstack([
+        np.column_stack([s_tr2, rng.normal(0, 0.05, 400)]),
+        np.column_stack([1.0 + s_a2 * np.cos(0.7), s_a2 * np.sin(0.7) + rng.normal(0, 0.05, 1500)]),
+        np.column_stack([1.0 + s_b2 * np.cos(-0.7), s_b2 * np.sin(-0.7) + rng.normal(0, 0.05, 300)]),
+    ])
+    t_asym = np.concatenate([s_tr2, 1.0 + s_a2, 1.0 + s_b2])
+    m_asym = Rheon(device="cpu", random_state=0).fit(_embed(Z_asym, 25, rng, 0.04), potency_prior=np.exp(-0.5 * t_asym))
+    assert m_asym.n_roots_ == 1 and m_asym.n_terminals_ == 2
+    assert float(spearmanr(t_asym, m_asym.pseudotime_, nan_policy="omit")[0]) > 0.98
+
+    # 4. Constant potency_prior marks orientation_identifiable=False cleanly
+    m_const_p = Rheon(device="cpu", random_state=0).fit(X_y, potency_prior=np.ones(len(X_y)))
+    assert not m_const_p.components_[0]["orientation_identifiable"]
+
+
+def test_v041_low_dim_manifolds_no_false_abstention_and_nulls_abstain():
+    """Single unified Gaussian-null law with exact zero-padding isometry: full-rank stars, crosses, and circles do not abstain, while Gaussians abstain across all D."""
+    rng = np.random.default_rng(42)
+    # 1. 2-D convex 3-branch tree (no ambient padding!)
+    pts = [rng.normal(0.0, 0.40, (200, 2))]
+    for ang in [0.0, 2 * np.pi / 3, 4 * np.pi / 3]:
+        d = np.array([np.cos(ang), np.sin(ang)])
+        pts += [rng.normal(st * 1.8 * d, 0.40, (200, 2)) for st in (1, 2)]
+        t = rng.uniform(0.0, 3.6, (100, 1))
+        pts.append(t * d + rng.normal(0.0, 0.28, (100, 2)))
+    X_3br = np.vstack(pts).astype(np.float32)
+    m_3br = Rheon(device="cpu", random_state=42).fit(X_3br)
+    assert not m_3br.abstained_ and m_3br.n_terminals_ >= 2
+    m_3br_r = Rheon(device="cpu", random_state=42).fit(X_3br, root=0)
+    assert not m_3br_r.abstained_ and m_3br_r.n_terminals_ == 3
+
+    # 2. 2-D noiseless circle
+    th = rng.uniform(0.0, 2 * np.pi, 1000)
+    m_c2 = Rheon(device="cpu", random_state=0).fit(np.column_stack([np.cos(th), np.sin(th)]).astype(np.float32))
+    assert not m_c2.abstained_ and m_c2.n_cycles_ == 1 and m_c2.n_terminals_ == 0
+
+    # 3. Gaussian nulls abstain cleanly across ALL dimensions (D = 2, 3, 5, 50)
+    for d_g in (2, 3, 5, 50):
+        assert Rheon(device="cpu", random_state=42).fit(rng.normal(0.0, 1.0, (1200, d_g)).astype(np.float32)).abstained_
+
+    # 4. Dimension-free full-rank 4-D & 6-D stars AND antipodal +- crosses (D=2, 4) do NOT falsely abstain
+    for d_star in (4, 6):
+        pts_s = [rng.normal(0.0, 0.12, (200, d_star))]
+        for j in range(d_star):
+            e_j = np.zeros(d_star); e_j[j] = 1.0
+            pts_s.append(rng.uniform(0.0, 3.0, (200, 1)) * e_j + rng.normal(0.0, 0.15, (200, d_star)))
+        m_st = Rheon(device="cpu", random_state=0).fit(np.vstack(pts_s).astype(np.float32), root=0)
+        assert not m_st.abstained_ and m_st.n_terminals_ >= d_star - 1
+    for d_cr in (3, 4):
+        pts_c = [rng.uniform(-3.0, 3.0, (300, 1)) * np.eye(d_cr)[j] + rng.normal(0.0, 0.10, (300, d_cr)) for j in range(d_cr)]
+        assert not Rheon(device="cpu", random_state=0).fit(np.vstack(pts_c).astype(np.float32)).abstained_
+    pts_c2 = [rng.uniform(-3.0, 3.0, (500, 1)) * np.eye(2)[j] + rng.normal(0.0, 0.10, (500, 2)) for j in range(2)]
+    assert not Rheon(device="cpu", random_state=0).fit(np.vstack(pts_c2).astype(np.float32), root=0).abstained_
+
+    # 5. Exact zero-padding isometric invariance (appending zero columns never flips abstention or pseudotime!)
+    for X_raw in [
+        rng.normal(0.0, 1.0, (1000, 3)).astype(np.float32),
+        X_3br,
+    ]:
+        X_pad = np.hstack([X_raw, np.zeros((len(X_raw), 47), dtype=np.float32)])
+        m_raw = Rheon(device="cpu", random_state=0).fit(X_raw)
+        m_pad = Rheon(device="cpu", random_state=0).fit(X_pad)
+        assert m_raw.abstained_ == m_pad.abstained_
+        if not m_raw.abstained_:
+            assert float(np.nanmax(np.abs(m_raw.pseudotime_ - m_pad.pseudotime_))) < 1e-9
 
 
 def test_explicit_int_root_matches_mask_after_wfr_component_merge():

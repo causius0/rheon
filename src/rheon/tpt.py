@@ -2,7 +2,7 @@
 Neumann Heat-Kernel Reflection & 0-D Morse Persistence Tip Discovery,
 2-Step Smoothed Coifman-Lafon Diffusion-Tensor Unrooted Origin,
 Arm-Length-Invariant Gromov-Product Committed Cores, Exact M-Matrix TPT Committors,
-and Hodge-Integrated Reactive Arc-Length Pseudotime for Rheon v0.4.0.
+and Hodge-Integrated Reactive Arc-Length Pseudotime for Rheon v0.4.1.
 """
 from __future__ import annotations
 from typing import Optional
@@ -197,7 +197,7 @@ def partition_tips_by_prior(
             s2 = float(np.sum((sv[:k] - sv[:k].mean()) ** 2) + np.sum((sv[k:] - sv[k:].mean()) ** 2))
             if s2 < best_sse2:
                 best_sse2, best_k = s2, k
-        return [tips[i] for i in order[:best_k]], [tips[i] for i in order[best_k:]], bool(best_sse2 < 0.5 * sse1)
+        return [tips[i] for i in order[:best_k]], [tips[i] for i in order[best_k:]], bool(sse1 > 1e-11 and best_sse2 < 0.5 * sse1)
 
     if t_mean_lm is not None:
         return _split_1d((P1 @ t_mean_lm)[tips])
@@ -208,7 +208,18 @@ def partition_tips_by_prior(
         if rts and snk:
             return rts, snk, True
     if potency_lm is not None:
-        snk, rts, ok = _split_1d((P1 @ potency_lm)[tips])
+        pot_sm = P1 @ potency_lm
+        snk, rts, ok = _split_1d(pot_sm[tips])
+        # Monotone-invariant physical root condition: a tip strictly below the global manifold
+        # median potency cannot be a pluripotent source whenever another tip sits above the median
+        # (prevents extreme low-entropy outlier lineages from pulling differentiated tips into roots
+        # without compressing upper-tail separation or distorting unequal branch masses).
+        med_all = float(np.median(pot_sm))
+        hi_rts = [t for t in rts if pot_sm[t] >= med_all]
+        if hi_rts and len(hi_rts) < len(rts):
+            lo_rts = [t for t in rts if pot_sm[t] < med_all]
+            rts = hi_rts
+            snk = snk + lo_rts
         return rts, snk, ok
     return [tips[0]], tips[1:], False
 

@@ -1,6 +1,6 @@
 """
 Geodesic Entropic Unbalanced Transport (WFR / Schrodinger Bridge) and
-Velocity Prior Calibration for Rheon v0.4.0.
+Velocity Prior Calibration for Rheon v0.4.1.
 """
 from __future__ import annotations
 from typing import Optional

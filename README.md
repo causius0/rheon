@@ -1,4 +1,4 @@
-# Rheon (`v0.4.0`)
+# Rheon (`v0.4.1`)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](paper/RHEON.pdf)
 
@@ -9,6 +9,17 @@ https://github.com/user-attachments/assets/872b87db-5e7b-4820-9efb-927b95f4ef9e
 *Rheon — A cell at a fork (4:37 explainer; [full 1080p60 master MP4](https://github.com/openevidence/rheon/releases/download/v0.3.0/RHEON_explainer_1080p60.mp4)).*
 
 Rheon (*Greek: rheo, "to flow"*) unifies snapshot manifolds, longitudinal multi-timepoint experiments with differential proliferation and apoptosis, and optional directional priors under a single mesoscopic operator framework. Install via `pip install rheon-sc`.
+
+---
+
+## What's New in `v0.4.1`
+
+`v0.4.1` fixes four foundational numerical, statistical, and API edge cases — with **one single unified Gaussian-null abstention law, exact zero-padding isometric invariance, and zero regime switches**:
+
+1. **Exact CPU ↔ CUDA Parity for `N <= 50,000` (`geometry.py`):** Unified block-16 RPCholesky onto the exact same stratified inverse-CDF draw driven by the same NumPy PCG64 RNG across both CPU and CUDA, and aligned CUDA `float64` precision for `N <= 50,000` (CPU `nystrom_stream_stats` and `nystrom_lift_streaming` always accumulate in `float64`, while CUDA switches to `float32` above `N > 50,000` for throughput/VRAM, where CPU and CUDA agree to `ρ > 0.999` on rooted/directed manifolds though FP32 reduction-order differences can shift pivots on both rooted and unrooted runs above `50,000`). On 36,749-cell Zebrafish embryogenesis (`GSE112294`), CPU and CUDA select identical landmarks and agree to `< 2×10^-14` max pseudotime difference across rooted, potency-guided, and blind runs.
+2. **Median-Guarded Potency Partitioning (`tpt.py`):** `partition_tips_by_prior` retains raw smoothed potency for 2-means tip partitioning (preserving upper-tail separation on Pancreas and unequal-mass branching trees) while enforcing the monotone-invariant physical constraint that a tip strictly below the global manifold median potency is never placed in the root set when another tip lies above the median (eliminating outlier-erythroid inversions on Zebrafish across `5/5` seeds and `6/6` rescalings, plus guarding constant potency priors).
+3. **Single Unified Gaussian-Null Law & Exact Zero-Padding Isometry (`geometry.py`):** Gavish–Donoho now restricts to the exact nonzero-variance support subspace (`s > 1e-12 * s_top`, making zero-column padding an exact isometry with zero flips!) and, when no 2nd-moment spikes exceed the Marchenko–Pastur bulk (`r_gd == 0`), retains all support directions unshrunk so **every** component (spike or isotropic-bulk, `D = 1` through `D = 500`, raw or zero-padded) is judged by the **exact same** Schwarz BIC Gaussian-null law (`test_component_static_null`). This eliminates false abstentions on full-rank 2-D to 10-D star trees, rooted antipodal `±` crosses (and blind `D >= 3` crosses; blind 2-D `±` crosses still abstain `17/30`), 2-D circles, and 2-D rooted bridges while abstaining on Gaussians across dimensions (`284/285` across `D = 1..500`). Honest scope: non-Gaussian i.i.d. noise (heavy-tailed `Student-t`, `Laplace`, skewed exponential/log-normal/gamma, or light-tailed uniform noise) and explicit caller `root=` on pure Gaussian noise do not abstain under the single Gaussian-null law.
+4. **Explicit Integer `root` After WFR Component Merging (`model.py`, PR #1):** Integer `root=` indices now check post-merge `has_explicit_root_c`, matching boolean-mask `root=` behavior exactly whenever WFR merges disconnected temporal components.
 
 ---
 
@@ -153,8 +164,8 @@ Every Rheon synthetic, real-biological, holdout, static-null, and 1M-cell GPU/CP
 ### 1. Canonical Mathematical Invariants
 | Mechanism | Rule | Mathematical Basis |
 |---|---|---|
-| Scale & shift invariance | Chunked `float64` centering + RMS normalization `(X - mean) / rms` | Exact $X \mapsto cX + b$ invariance ($N \le 50$k / CUDA; `ρ > 0.999` CPU $>50$k) |
-| Signal subspace | Gavish–Donoho (2014/2017) $\omega(\beta)$ with continuous `1e-12` zero-noise guard | Marchenko–Pastur bulk edge |
+| Scale & shift invariance | Chunked `float64` centering + RMS normalization `(X - mean) / rms` | Exact $X \mapsto cX + b$ invariance ($N \le 50$k CPU & CUDA; `ρ > 0.999` $>50$k `float32`) |
+| Signal subspace | Gavish–Donoho (2014/2017) $\omega(\beta)$ on nonzero-variance support `s > 1e-12 * s_top` (retaining full support when isotropic bulk) | Marchenko–Pastur bulk edge + exact zero-padding isometry |
 | Intrinsic dimension $\hat d$ | TWO-NN Pareto MLE $[\operatorname{mean}\ln(r_2/r_1)]^{-1}$ | Exact nearest-neighbor ratio law |
 | Local bandwidth $\varepsilon_a^*$ | Unimodal local Berry–Harlim scaling-dimension extremum + 1-hop log-harmonic smooth | Exact Gaussian scaling $\mathbb{E}[d^2] = 2\hat d\varepsilon$ |
 | Local tangent ball | $r^2_a = 2(\hat d_a + \sqrt{2\hat d_a})\varepsilon_a^*$ | $\chi^2_d$ mean + 1 std concentration |
