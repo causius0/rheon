@@ -64,7 +64,7 @@ def score_switch_genes(
     mv = mv / mv.sum()
     Mv = len(phi)
 
-    # Exact Silverman bandwidth for 1D Nadaraya-Watson regression E[. | Phi] (zero magic knob!)
+    # Silverman rule-of-thumb bandwidth for 1D Nadaraya-Watson regression E[. | Phi]
     h_phi = max(1.06 * float(np.std(phi)) * (Mv ** (-0.2)), 1e-6)
     K_phi = np.exp(-0.5 * ((phi[:, None] - phi[None, :]) / h_phi) ** 2) * mv[None, :]
     K_phi /= np.maximum(K_phi.sum(axis=1, keepdims=True), 1e-30)

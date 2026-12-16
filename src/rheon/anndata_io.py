@@ -6,7 +6,7 @@ from typing import Optional
 import numpy as np
 
 from .model import Rheon
-from .geometry import nystrom_stream_lift
+from .geometry import nystrom_lift_streaming
 
 
 def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray:
@@ -29,10 +29,10 @@ def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray
     # Exact transition-kernel displacement in 2D embedding space: v_emb(a) = sum_b P_dir[a, b] * (y_b - y_a)
     P_dir = model.P_dir_lm_
     v_emb_lm = (P_dir @ emb_lm) - (P_dir.sum(axis=1, keepdims=True) * emb_lm)
-    lifted, _ = nystrom_stream_lift(
+    lifted = nystrom_lift_streaming(
         sub["X_den"], sub["Z"], sub["eps_a"],
-        scalars={}, angles={}, matrices={"v_emb": v_emb_lm},
-        device=model.device_,
+        fields_1d={}, fields_2d={"v_emb": v_emb_lm},
+        device=sub["device"],
     )
     v_emb = lifted["v_emb"]
     v_emb[model.is_static_] = 0.0
@@ -47,6 +47,7 @@ def embed_anndata(
     potency_key: Optional[str] = None,
     root: Optional[int | str | np.ndarray] = None,
     root_cluster_key: Optional[str] = None,
+    counts_layer: Optional[str] = None,
     embedding_key: Optional[str] = "X_umap",
     device: str = "auto",
     random_state: int = 0,
@@ -99,15 +100,12 @@ def embed_anndata(
         else:
             raise ValueError(f"root={root!r} not found in obs_names and root_cluster_key not provided.")
 
-    # Pass raw counts only if non-negative and no explicit potency/time/root given
+    # Pass raw counts only when explicitly requested via counts_layer (never silently guessing from adata.X!)
     counts = None
-    if potency_prior is None and time_labels is None and root_arg is None and ad.X is not None:
-        try:
-            mn = float(ad.X.min())
-            if mn >= 0.0:
-                counts = ad.X
-        except Exception:
-            counts = None
+    if counts_layer is not None:
+        if counts_layer not in ad.layers:
+            raise ValueError(f"counts_layer={counts_layer!r} not found in adata.layers.")
+        counts = ad.layers[counts_layer]
 
     model = Rheon(device=device, random_state=random_state).fit(
         X,

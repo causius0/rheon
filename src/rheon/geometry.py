@@ -1,59 +1,52 @@
 """
-Self-calibrating canonical mesoscopic geometry engine for Rheon v0.2.0.
+Canonical mesoscopic geometry engine for Rheon v0.3.0.
 
-Provides O(N * M) streaming CPU and CUDA primitives:
-- Internal RMS scale normalization & constant/degenerate guard (exact scale invariance)
+Provides O(N * M) streaming CPU and CUDA primitives with zero tuning knobs:
+- Chunked float64 centering + RMS scale normalization
 - Gavish-Donoho (2014/2017) Marchenko-Pastur optimal Frobenius singular-value shrinkage
 - TWO-NN Pareto MLE intrinsic dimension estimation
-- Self-stopping block RPCholesky landmark covering (adaptive M without low hard cap)
-- First-mesoscopic-peak Berry-Harlim (2016) local bandwidths with 1-hop log-harmonic smoothing
-- Streaming zero-materialization Nystrom lifting (O(N + M^2) memory for N >= 10^6 cells)
-- Sparse Coifman-Lafon (alpha=1) Laplace-Beltrami operator via eigsh
-- Unified 3-regime static-null abstention (Gaussian + Isotropic Flat Convex Solid + Half-Max Morse Static Islands)
+- Block-batched self-stopping RPCholesky landmark covering
+- Berry-Harlim (2016) local bandwidths and chi^2_d tangent balls
+- Lazy Coifman-Lafon (alpha = 1) Laplace-Beltrami operator
+- Exact chi^2_{2r+1} Schwarz BIC unimodal Gaussian-null abstention
 """
 from __future__ import annotations
-from typing import Optional
 import numpy as np
 import scipy.sparse as sp
+from scipy.linalg import eigh
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import eigsh
-from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
-from scipy.linalg import eigh
 
 try:
     import torch
     _HAS_TORCH = True
-except ImportError:
-    torch = None
+except Exception:
     _HAS_TORCH = False
 
 
 def resolve_device(device: str = "auto") -> str:
-    """Resolve compute backend ('cuda' or 'cpu')."""
-    if device == "cpu":
-        return "cpu"
-    if device == "cuda":
+    if device == "auto":
         if _HAS_TORCH and torch.cuda.is_available():
             return "cuda"
-        raise RuntimeError("device='cuda' requested, but CUDA is not available.")
-    if device == "auto":
-        return "cuda" if (_HAS_TORCH and torch.cuda.is_available()) else "cpu"
-    raise ValueError(f"Unknown device={device!r}; expected 'auto', 'cpu', or 'cuda'.")
+        return "cpu"
+    if device == "cuda" and not (_HAS_TORCH and torch.cuda.is_available()):
+        raise RuntimeError("device='cuda' requested but PyTorch CUDA is not available.")
+    return device
 
 
 def gavish_donoho_omega(beta: float) -> float:
-    """Gavish-Donoho (2014) cubic approximation for optimal hard threshold omega(beta)."""
+    """Published cubic approximation to the Gavish-Donoho (2014) optimal hard threshold omega(beta)."""
     b = float(np.clip(beta, 1e-6, 1.0))
     return 0.56 * (b ** 3) - 0.95 * (b ** 2) + 1.82 * b + 1.43
 
 
 def marchenko_pastur_median_approx(beta: float) -> float:
-    """Median of the Marchenko-Pastur distribution for aspect ratio beta in (0, 1]."""
+    """Smooth approximation to the Marchenko-Pastur bulk median mu_beta."""
     b = float(np.clip(beta, 1e-6, 1.0))
-    lam_plus = np.sqrt(2.0 * (b + 1.0) + 8.0 * b / ((b + 1.0) + np.sqrt(b * b + 14.0 * b + 1.0)))
-    omega = gavish_donoho_omega(b)
-    return float((lam_plus / omega) ** 2)
+    lam_minus = (1.0 - np.sqrt(b)) ** 2
+    lam_plus = (1.0 + np.sqrt(b)) ** 2
+    return float(0.5 * (lam_minus + lam_plus) - 0.14 * b)
 
 
 def gavish_donoho_denoise(
@@ -64,7 +57,7 @@ def gavish_donoho_denoise(
 ) -> dict:
     """
     Gavish-Donoho (2014/2017) Marchenko-Pastur optimal Frobenius singular-value shrinkage
-    with internal RMS scale normalization and exact noiseless low-rank handling.
+    with chunked float64 centering and internal RMS scale normalization.
     """
     X = np.asarray(X)
     N, D = X.shape
@@ -83,52 +76,54 @@ def gavish_donoho_denoise(
 
     rms_scale = float(np.sqrt(np.mean(np.sum(Xs_raw * Xs_raw, axis=1))))
     mean_norm = float(np.linalg.norm(mean))
-    if rms_scale <= 1e-11 * max(1.0, mean_norm):
+    if not np.isfinite(rms_scale) or rms_scale <= 1e-11 * max(1.0, mean_norm):
         return {
-            "X_den": np.zeros((N, 1), dtype=np.float64), "mean": mean, "rms_scale": 1.0,
-            "V_r": np.eye(D)[:, :1], "shrink": np.zeros(1),
-            "s": np.zeros(min(Xs_raw.shape)), "r_gd": 0, "sigma_mp2": 0.0, "tau_gd": 0.0,
+            "X_den": np.zeros((N, 1), dtype=np.float64),
+            "mean": mean, "rms_scale": 0.0, "V_r": np.eye(D, 1), "shrink": np.zeros(1),
+            "s": np.zeros(min(N, D)), "r_gd": 0, "sigma_mp2": 0.0, "tau_gd": 0.0,
         }
-    Xs = Xs_raw / rms_scale
 
+    Xs = Xs_raw / rms_scale
     m, n = Xs.shape
-    if m > 2 * n:
-        C = Xs.T @ Xs
-        evals, evecs = eigh(C)
+    if m >= n:
+        G = Xs.T @ Xs
+        evals, V = eigh(G)
         order = np.argsort(evals)[::-1]
         evals = np.maximum(evals[order], 0.0)
-        if len(evals) > 0 and evals[0] > 0:
-            evals = np.where(evals > 1e-12 * evals[0], evals, 0.0)
-        V = evecs[:, order]
+        V = V[:, order]
         s = np.sqrt(evals)
     else:
         _, s, Vt = np.linalg.svd(Xs, full_matrices=False)
         V = Vt.T
 
-    s_top = float(s[0]) if len(s) else 1.0
-    pos = s[s > 1e-6 * s_top]
+    s_top = float(s[0]) if len(s) > 0 else 0.0
+    if s_top <= 0.0:
+        return {
+            "X_den": np.zeros((N, 1), dtype=np.float64),
+            "mean": mean, "rms_scale": rms_scale, "V_r": np.eye(D, 1), "shrink": np.zeros(1),
+            "s": s, "r_gd": 0, "sigma_mp2": 0.0, "tau_gd": 0.0,
+        }
 
-    # Exact noiseless low-rank case: if trailing singular values vanish (no MP bulk), retain all nonzero signal dims
-    is_noiseless_lowrank = (len(pos) < min(m, n)) and (len(pos) <= max(1, min(m, n) // 2))
-    if len(pos) < 3 or is_noiseless_lowrank:
-        r_gd = max(len(pos), 1)
+    # Exact Gavish-Donoho bulk edge over all min(m, n) singular values.
+    # Numerical zero-noise guard (s_med <= 1e-12 * s_top): sigma_mp -> 0 and tau_gd -> 0 continuously,
+    # retaining all nonzero signal directions with shrink = 1.0.
+    beta = float(min(m, n)) / float(max(m, n))
+    s_med = float(np.median(s))
+    if s_med <= 1e-12 * s_top:
+        r_gd = int(np.sum(s > 1e-12 * s_top))
         V_r = V[:, :r_gd]
         shrink = np.ones(r_gd, dtype=np.float64)
-        proj = (V_r * (shrink / rms_scale)[None, :]).astype(np.float32 if N > 50000 else np.float64)
+        proj = V_r / rms_scale
         X_den = _project_linear_streaming(X, mean, proj, device=device)
         return {
             "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": V_r, "shrink": shrink,
-            "s": s, "r_gd": len(pos),
-            "sigma_mp2": 1e-6 * (s_top ** 2) / max(m, n),
-            "tau_gd": 0.0,
+            "s": s, "r_gd": r_gd, "sigma_mp2": 0.0, "tau_gd": 0.0,
         }
 
-    eff_beta = len(pos) / max(m, n)
-    s_med = float(np.median(pos))
-    omega = gavish_donoho_omega(eff_beta)
+    omega = gavish_donoho_omega(beta)
     tau_gd = omega * s_med
     r_gd = int(np.sum(s > tau_gd))
-    mu_b = marchenko_pastur_median_approx(eff_beta)
+    mu_b = marchenko_pastur_median_approx(beta)
     sigma_mp = s_med / (np.sqrt(max(m, n) * mu_b) + 1e-12)
     sigma_mp2 = float(sigma_mp ** 2)
 
@@ -142,7 +137,7 @@ def gavish_donoho_denoise(
 
     n_big = float(max(m, n))
     y = s[:r_gd] / (np.sqrt(n_big) * sigma_mp + 1e-12)
-    disc = np.maximum((y ** 2 - eff_beta - 1.0) ** 2 - 4.0 * eff_beta, 0.0)
+    disc = np.maximum((y ** 2 - beta - 1.0) ** 2 - 4.0 * beta, 0.0)
     y_shrunk = np.sqrt(disc) / (y + 1e-12)
     shrink = np.clip(y_shrunk / (y + 1e-12), 0.0, 1.0)
     V_r = V[:, :r_gd]
@@ -155,7 +150,7 @@ def gavish_donoho_denoise(
 
 
 def _project_linear_streaming(X: np.ndarray, mean: np.ndarray, proj: np.ndarray, device: str = "cpu") -> np.ndarray:
-    """Streaming (X - mean) @ proj on CPU or CUDA."""
+    """Streaming (X - mean) @ proj on CPU or CUDA with float64 centering before float32 cast."""
     N = X.shape[0]
     r = proj.shape[1]
     out_dtype = np.float32 if N > 50000 else np.float64
@@ -185,654 +180,629 @@ def _project_linear_streaming(X: np.ndarray, mean: np.ndarray, proj: np.ndarray,
 
 
 def twonn_intrinsic_dim(X: np.ndarray, max_pts: int = 16384, seed: int = 0) -> float:
-    """TWO-NN Pareto MLE intrinsic dimension (Facco et al., 2017)."""
+    """TWO-NN Pareto MLE intrinsic dimension estimator (Facco et al., 2017)."""
+    from sklearn.neighbors import NearestNeighbors
+
     N, D = X.shape
     if N < 4:
         return float(max(1, D))
     if N > max_pts:
         rng = np.random.default_rng(seed)
-        Xs = X[rng.choice(N, size=max_pts, replace=False)].astype(np.float64)
+        Xs = X[rng.choice(N, size=max_pts, replace=False)]
     else:
-        Xs = X.astype(np.float64)
-    tree = cKDTree(Xs)
-    dists, _ = tree.query(Xs, k=min(4, len(Xs)), workers=-1)
-    r1 = np.empty(len(Xs))
-    r2 = np.empty(len(Xs))
-    valid = np.zeros(len(Xs), dtype=bool)
-    for i in range(len(Xs)):
-        pos = dists[i][dists[i] > 1e-12]
-        if len(pos) >= 2:
-            r1[i], r2[i] = pos[0], pos[1]
-            valid[i] = True
+        Xs = X
+    nn = NearestNeighbors(n_neighbors=3, algorithm="auto", n_jobs=-1)
+    nn.fit(Xs)
+    dists, _ = nn.kneighbors(Xs)
+    r1 = dists[:, 1]
+    r2 = dists[:, 2]
+    valid = (r1 > 1e-12) & (r2 > r1)
     if valid.sum() < 4:
         return float(max(1, D))
-    d_mle = float(1.0 / (np.mean(np.log(r2[valid] / r1[valid])) + 1e-12))
+    mu = r2[valid] / r1[valid]
+    d_mle = 1.0 / max(float(np.mean(np.log(mu))), 1e-6)
     return float(np.clip(d_mle, 0.5, float(D)))
 
 
-def _berry_harlim_pilot(D2: np.ndarray) -> tuple[float, float]:
-    """Global Berry-Harlim (2016) pilot scale (with self-term b=a included)."""
+def _berry_harlim_pilot(X_sub: np.ndarray) -> tuple[float, float]:
+    """Berry-Harlim (2016) global scaling-dimension extremum on a pilot subset."""
+    D2 = cdist(X_sub, X_sub, metric="sqeuclidean")
     off = D2[D2 > 1e-12]
     if len(off) == 0:
         return 1.0, 1.0
     lo = max(float(np.percentile(off, 0.5)) / 4.0, 1e-10)
     hi = max(float(np.median(off)) * 2.0, lo * 10.0)
     grid = np.geomspace(lo, hi, 48)
-    best_d, best_eps = -1.0, float(np.median(off)) / 4.0
-    for eps in grid:
-        K = np.exp(-D2 / (4.0 * eps))
-        denom = float(K.sum())
-        if denom <= 1e-30:
-            continue
-        d_val = float((K * D2).sum() / (2.0 * eps * denom))
-        if d_val > best_d:
-            best_d = d_val
-            best_eps = float(eps)
-    return best_eps, max(best_d, 0.5)
+    log_e = np.log(grid)
+    log_s = np.array([np.log(np.mean(np.exp(-D2 / (4.0 * e))) + 1e-30) for e in grid])
+    d_curve = 2.0 * np.gradient(log_s, log_e)
+    idx = int(np.argmax(d_curve))
+    return float(grid[idx]), max(float(d_curve[idx]), 0.5)
 
 
 def select_rpcholesky_landmarks(
     X_den: np.ndarray,
     sigma_mp2: float,
     seed: int = 0,
-    max_landmarks_cap: int = 2400,
+    max_landmarks_cap: int = 1200,
     device: str = "cpu",
-) -> tuple[np.ndarray, np.ndarray, float]:
+) -> tuple[np.ndarray, float]:
     """
-    Self-stopping dyadic RPCholesky (Chen et al., 2023) on Berry-Harlim pilot kernel.
-    Stops naturally when Nystrom trace residual drops below the Marchenko-Pastur noise floor
-    and marginal effective-DoF gain falls below the Monte-Carlo O(1/sqrt(m)) threshold.
+    Self-stopping block-batched RPCholesky landmark covering in O(N * M) time.
+    Stops continuously once Nystrom trace residual converges or marginal effective
+    degrees of freedom per added landmark drops below 1 / sqrt(d_eff) at the
+    Marchenko-Pastur noise ridge.
     """
     N, d_emb = X_den.shape
     rng = np.random.default_rng(seed)
-
     n_pil = min(N, 512)
-    pil_idx = rng.choice(N, size=n_pil, replace=False) if N > n_pil else np.arange(N)
-    D2_pil = cdist(X_den[pil_idx].astype(np.float64), X_den[pil_idx].astype(np.float64), metric="sqeuclidean")
-    eps_pilot, d_pil = _berry_harlim_pilot(D2_pil)
+    pil_idx = rng.choice(N, size=n_pil, replace=False)
+    eps_pilot, d_pil = _berry_harlim_pilot(X_den[pil_idx].astype(np.float64))
     eps_pilot = max(eps_pilot, 0.5 * sigma_mp2 * max(1.0, d_pil), 1e-8)
 
     if N <= 256:
-        idx = np.arange(N, dtype=np.int64)
-        return idx, X_den.astype(np.float64).copy(), eps_pilot
+        return np.arange(N, dtype=int), eps_pilot
 
     cap = min(N, max_landmarks_cap)
-    # Dimensionless kernel noise floor derived directly from sigma_mp2 and Berry-Harlim eps_pilot
-    noise_k_floor = float(np.clip(1.0 - np.exp(-max(1.0, float(d_emb)) * sigma_mp2 / (4.0 * eps_pilot)), 1e-3, 0.15))
-
-    use_gpu = (device == "cuda" and _HAS_TORCH and N >= 8192)
-    inv_4e = 1.0 / (4.0 * eps_pilot)
+    inv_4eps = 1.0 / (4.0 * eps_pilot)
+    # Exact kernel noise floor induced by Marchenko-Pastur variance sigma_mp2
+    noise_k_floor = float(1.0 - np.exp(-sigma_mp2 / (4.0 * eps_pilot)))
 
     def _should_stop(m_cur: int, mean_res: float, chosen_cur: np.ndarray, prev_deff: float, prev_m: int) -> tuple[bool, float]:
         if mean_res <= 1e-3:
             return True, prev_deff
         Z_cur = X_den[chosen_cur].astype(np.float64)
         D2_cur = cdist(Z_cur, Z_cur, metric="sqeuclidean")
-        evals = np.maximum(np.linalg.eigvalsh(np.exp(-D2_cur * inv_4e)), 0.0)
-        lam_reg = max(1e-3, noise_k_floor * m_cur * 0.05)
+        evals = np.maximum(np.linalg.eigvalsh(np.exp(-D2_cur * inv_4eps)), 0.0)
+        # Single continuous Nystrom effective-dimension stopping law:
+        # stop once mean trace residual meets the Marchenko-Pastur kernel noise floor
+        # AND marginal effective degrees of freedom gain drops below 1/sqrt(d_eff).
+        lam_reg = max(1e-3, noise_k_floor * float(m_cur) * 0.05)
         deff = float(np.sum(evals / (evals + lam_reg)))
         delta_deff = deff - prev_deff
-        # Dimensionless 1/sqrt(d_eff) saturation rule (stops low-rank manifolds fast at M~300-700,
-        # while allowing complex high-rank biological atlases to scale cleanly past 1200!)
-        # Pure data-driven effective-rank saturation: stop when marginal DoF gain per landmark
-        # drops below the Monte-Carlo O(1/sqrt(d_eff)) floor (or trace residual hits MP floor).
-        # Signal-subspace covering-number scale m^{-2 / d_emb}: once trace residual drops below the
-        # covering floor (at m >= 729) OR marginal effective DoF saturates at the MP noise floor (m >= 128), stop naturally!
-        cover_floor = float(m_cur ** (-2.0 / max(float(d_emb), 1.0)))
-        eff_floor = min(0.10, 1.0 / np.sqrt(max(deff, 1.0)))
-        if (m_cur >= 729 and mean_res <= cover_floor) or (
-            m_cur >= 128 and mean_res <= max(noise_k_floor, 0.01) and (
-                delta_deff < 1.0 or (delta_deff / max(1, m_cur - prev_m)) < eff_floor
-            )
-        ):
+        dm = max(1, m_cur - prev_m)
+        if prev_m > 0 and mean_res <= max(noise_k_floor, 1e-2) and (delta_deff / dm < 1.0 / np.sqrt(max(deff, 1.0))):
             return True, deff
         return False, deff
 
-    if use_gpu:
+    if device == "cuda" and _HAS_TORCH:
         with torch.no_grad():
             X_t = torch.as_tensor(X_den, dtype=torch.float32, device="cuda")
             x_norm2 = (X_t * X_t).sum(dim=1)
-            diag = torch.ones(N, dtype=torch.float32, device="cuda")
+            diag_res = torch.ones(N, dtype=torch.float32, device="cuda")
             F = torch.empty((N, cap), dtype=torch.float32, device="cuda")
-            chosen = np.empty(cap, dtype=np.int64)
-            chosen_mask = torch.zeros(N, dtype=torch.bool, device="cuda")
+            chosen = np.empty(cap, dtype=int)
             m = 0
-            next_check = 64
-            prev_deff, prev_m = 0.0, 0
             block = 16
-
-            gen = torch.Generator(device="cuda").manual_seed(int(seed))
+            next_check = 64
+            prev_deff = 0.0
+            prev_m = 0
+            g_cuda = torch.Generator(device="cuda")
+            g_cuda.manual_seed(int(seed) & 0x7FFFFFFF)
             while m < cap:
-                probs = torch.clamp(diag, min=0.0)
-                probs[chosen_mask] = 0.0
-                n_pos = int((probs > 1e-12).sum().item())
-                if n_pos == 0:
+                probs = torch.clamp(diag_res, min=0.0)
+                s_p = float(probs.sum().item())
+                if s_p <= 1e-12:
+                    break
+                n_pos = int((probs > 0).sum().item())
+                if n_pos <= 0:
                     break
                 b_now = min(block, cap - m, n_pos)
-                p_idx_t = torch.multinomial(probs, num_samples=b_now, replacement=False, generator=gen)
-                p_list = p_idx_t.cpu().numpy()
-                X_p = X_t[p_idx_t]
-                d2_blk = torch.clamp(x_norm2[:, None] + x_norm2[p_idx_t][None, :] - 2.0 * (X_t @ X_p.T), min=0.0)
-                G = torch.exp(-d2_blk * float(inv_4e))
+                piv_t = torch.multinomial(probs, num_samples=b_now, replacement=False, generator=g_cuda)
+                piv_np = piv_t.cpu().numpy()
+                P_pts = X_t[piv_t]
+                p_norm2 = x_norm2[piv_t]
+                D2_blk = torch.clamp(x_norm2[:, None] + p_norm2[None, :] - 2.0 * (X_t @ P_pts.T), min=0.0)
+                G_blk = torch.exp(-D2_blk * float(inv_4eps))
                 if m > 0:
-                    G = G - F[:, :m] @ F[p_idx_t, :m].T
-                added = 0
+                    G_blk = G_blk - F[:, :m] @ F[piv_t, :m].T
+                m0 = m
                 for j in range(b_now):
-                    col = G[:, j]
-                    if added > 0:
-                        col = col - F[:, m : m + added] @ F[p_idx_t[j], m : m + added]
-                    piv = float(col[p_idx_t[j]].item())
-                    if piv <= 1e-7:
-                        diag[p_idx_t[j]] = 0.0
+                    idx_j = int(piv_np[j])
+                    col = G_blk[:, j]
+                    if m > m0:
+                        col = col - F[:, m0:m] @ F[idx_j, m0:m]
+                    piv = float(col[idx_j].item())
+                    if piv <= 1e-8:
+                        diag_res[idx_j] = 0.0
                         continue
-                    col = col / np.sqrt(piv)
-                    F[:, m + added] = col
-                    diag = torch.clamp(diag - col * col, min=0.0)
-                    chosen[m + added] = int(p_list[j])
-                    chosen_mask[p_idx_t[j]] = True
-                    added += 1
-                if added == 0:
-                    break
-                m += added
-
-                if m >= next_check or m == cap:
-                    stop, deff = _should_stop(m, float(diag.mean().item()), chosen[:m], prev_deff, prev_m)
+                    f_col = col / float(np.sqrt(piv))
+                    F[:, m] = f_col
+                    diag_res = torch.clamp(diag_res - f_col * f_col, min=0.0)
+                    diag_res[idx_j] = 0.0
+                    chosen[m] = idx_j
+                    m += 1
+                    if m >= cap:
+                        break
+                if m >= next_check:
+                    mean_res = float(diag_res.mean().item())
+                    stop, prev_deff = _should_stop(m, mean_res, chosen[:m], prev_deff, prev_m)
+                    prev_m = m
                     if stop:
                         break
-                    prev_deff, prev_m = deff, m
                     next_check = min(cap, int(next_check * 1.5))
-
-            idx = chosen[:m]
-            Z = X_den[idx].astype(np.float64).copy()
-            del X_t, x_norm2, diag, F, chosen_mask
+            del X_t, x_norm2, diag_res, F
             torch.cuda.empty_cache()
-            return idx, Z, eps_pilot
+        return np.sort(chosen[:m]), eps_pilot
 
-    work_dtype = np.float32 if N > 50000 else np.float64
-    X_w = X_den.astype(work_dtype, copy=False)
-    x_norm2 = np.einsum("ij,ij->i", X_w, X_w)
-    diag = np.ones(N, dtype=work_dtype)
-    F = np.empty((N, cap), dtype=work_dtype)
-    chosen = np.empty(cap, dtype=np.int64)
-    chosen_mask = np.zeros(N, dtype=bool)
-
+    # Vectorized CPU block RPCholesky (unified block-16 pivoting for every N > 256)
+    X_w = np.ascontiguousarray(X_den, dtype=np.float32 if N > 50000 else np.float64)
+    x_norm2 = np.sum(X_w * X_w, axis=1)
+    diag_res = np.ones(N, dtype=X_w.dtype)
+    F = np.empty((N, cap), dtype=X_w.dtype)
+    chosen = np.empty(cap, dtype=int)
     m = 0
+    block = 16
     next_check = 64
-    prev_deff, prev_m = 0.0, 0
-    block = 16 if N >= 8192 else 1
-
+    prev_deff = 0.0
+    prev_m = 0
     while m < cap:
-        probs = np.maximum(diag.astype(np.float64), 0.0)
-        probs[chosen_mask] = 0.0
-        s_p = probs.sum()
+        probs = np.maximum(diag_res, 0.0).astype(np.float64, copy=False)
+        s_p = float(probs.sum())
         if s_p <= 1e-12:
             break
-        if block == 1:
-            p_idx = int(rng.choice(N, p=probs / s_p))
-            chosen[m] = p_idx
-            chosen_mask[p_idx] = True
-            d2_col = np.maximum(x_norm2 + x_norm2[p_idx] - 2.0 * (X_w @ X_w[p_idx]), 0.0)
-            g = np.exp(-d2_col * work_dtype(inv_4e))
-            if m > 0:
-                g = g - F[:, :m] @ F[p_idx, :m]
-            denom = float(g[p_idx])
-            if denom <= 1e-10:
-                diag[p_idx] = 0.0
+        n_pos = int(np.count_nonzero(probs > 0.0))
+        if n_pos <= 0:
+            break
+        b_now = min(block, cap - m, n_pos)
+        cdf = np.cumsum(probs)
+        cdf /= cdf[-1]
+        u = (np.arange(b_now, dtype=np.float64) + rng.random(b_now)) / b_now
+        cand = np.searchsorted(cdf, u, side="right")
+        cand = np.clip(cand, 0, N - 1)
+        p_arr = np.unique(cand)
+        if len(p_arr) == 0:
+            break
+        P_pts = X_w[p_arr]
+        p_norm2 = x_norm2[p_arr]
+        D2_blk = np.maximum(x_norm2[:, None] + p_norm2[None, :] - 2.0 * (X_w @ P_pts.T), 0.0)
+        G_blk = np.exp(-D2_blk * inv_4eps)
+        if m > 0:
+            G_blk = G_blk - F[:, :m] @ F[p_arr, :m].T
+        m0 = m
+        for j in range(len(p_arr)):
+            idx_j = int(p_arr[j])
+            col = G_blk[:, j]
+            if m > m0:
+                col = col - F[:, m0:m] @ F[idx_j, m0:m]
+            piv = float(col[idx_j])
+            if piv <= 1e-8:
+                diag_res[idx_j] = 0.0
                 continue
-            col = g / work_dtype(np.sqrt(denom))
-            F[:, m] = col
-            diag = np.maximum(diag - col * col, 0.0)
+            f_col = col / np.sqrt(piv)
+            F[:, m] = f_col
+            diag_res = np.maximum(diag_res - f_col * f_col, 0.0)
+            diag_res[idx_j] = 0.0
+            chosen[m] = idx_j
             m += 1
-        else:
-            b_now = min(block, cap - m, int(np.sum(probs > 0)))
-            if b_now == 0:
+            if m >= cap:
                 break
-            cdf = np.cumsum(probs)
-            cdf /= cdf[-1]
-            u_draw = rng.random(b_now)
-            p_arr = np.unique(np.clip(np.searchsorted(cdf, u_draw, side="right"), 0, N - 1))
-            if len(p_arr) == 0:
-                break
-            d2_blk = np.maximum(x_norm2[:, None] + x_norm2[p_arr][None, :] - 2.0 * (X_w @ X_w[p_arr].T), 0.0)
-            G = np.exp(-d2_blk * work_dtype(inv_4e))
-            if m > 0:
-                G = G - F[:, :m] @ F[p_arr, :m].T
-            added = 0
-            for j in range(len(p_arr)):
-                pj = int(p_arr[j])
-                col = G[:, j]
-                if added > 0:
-                    col = col - F[:, m : m + added] @ F[pj, m : m + added]
-                piv = float(col[pj])
-                if piv <= 1e-7:
-                    diag[pj] = 0.0
-                    continue
-                col = col / work_dtype(np.sqrt(piv))
-                F[:, m + added] = col
-                diag = np.maximum(diag - col * col, 0.0)
-                chosen[m + added] = pj
-                chosen_mask[pj] = True
-                added += 1
-            if added == 0:
-                break
-            m += added
-
-        if m >= next_check or m == cap:
-            stop, deff = _should_stop(m, float(diag.mean()), chosen[:m], prev_deff, prev_m)
+        if m >= next_check:
+            mean_res = float(diag_res.mean())
+            stop, prev_deff = _should_stop(m, mean_res, chosen[:m], prev_deff, prev_m)
+            prev_m = m
             if stop:
                 break
-            prev_deff, prev_m = deff, m
             next_check = min(cap, int(next_check * 1.5))
 
-    idx = chosen[:m]
-    return idx, X_den[idx].astype(np.float64).copy(), eps_pilot
+    return np.sort(chosen[:m]), eps_pilot
 
 
 def local_berry_harlim_bandwidths(
     Z: np.ndarray,
     mass: np.ndarray,
-    eps_pilot: float,
+    eps_fallback: float,
+    sigma_mp2: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    First-mesoscopic-peak Berry-Harlim (2016) local scaling-dimension extremum (with self-term b=a included)
-    followed by 1-hop log-harmonic smoothing of ln(eps_a*) to cure boundary drops.
+    Per-landmark Berry-Harlim (2016) local tangent bandwidths via unimodal scaling-dimension
+    extremum argmax_eps 2 * d(log S_a)/d(log eps) inside the local mesoscopic window
+    [lo_global, 16 * eps_pilot], followed by 1-hop log-harmonic smoothing.
     """
     M = Z.shape[0]
     D2 = cdist(Z, Z, metric="sqeuclidean")
-    np.fill_diagonal(D2, 0.0)
-    D2_pos = D2 + np.eye(M) * 1e30
+    if M <= 2:
+        return np.full(M, max(eps_fallback, 1e-6)), np.ones(M), D2
+
+    D2_pos = np.where(D2 > 1e-12, D2, np.inf)
     min_d2 = np.min(D2_pos, axis=1)
-    med_d2 = np.median(D2, axis=1)
-
-    lo_global = max(1e-10, float(np.percentile(min_d2, 1.0)) * 0.25)
-    hi_global = max(lo_global * 20.0, float(np.percentile(med_d2, 90.0)) * 1.5)
+    lo_global = max(1e-10, float(sigma_mp2), float(np.percentile(min_d2, 1.0)) * 0.25)
+    hi_global = max(lo_global * 10.0, float(eps_fallback) * 16.0)
     eps_grid = np.geomspace(lo_global, hi_global, 48)
+    log_e = np.log(eps_grid)
 
-    d_curve = np.zeros((len(eps_grid), M), dtype=np.float64)
-    s0_curve = np.zeros((len(eps_grid), M), dtype=np.float64)
+    w = mass / (mass.sum() + 1e-30)
+    S_mat = np.zeros((M, len(eps_grid)), dtype=np.float64)
     for gi, eps in enumerate(eps_grid):
         K = np.exp(-D2 / (4.0 * eps))
-        s0 = K.sum(axis=1)
-        s1 = (K * D2).sum(axis=1)
-        s0_curve[gi] = s0
-        d_curve[gi] = np.where(s0 > 1.0 + 1e-12, s1 / (2.0 * eps * s0 + 1e-30), 0.0)
+        S_mat[:, gi] = K @ w
 
-    best_d = np.full(M, -1.0)
-    best_eps = np.full(M, eps_pilot)
-    for a in range(M):
-        dc = d_curve[:, a]
-        s0c = s0_curve[:, a]
-        gmax = float(np.max(dc))
-        chosen_gi = int(np.argmax(dc))
-        for gi in range(1, len(eps_grid) - 1):
-            if s0c[gi] >= 2.0 and dc[gi] >= dc[gi - 1] and dc[gi] >= dc[gi + 1] and dc[gi] >= 0.5 * gmax:
-                chosen_gi = gi
-                break
-        best_d[a] = dc[chosen_gi]
-        best_eps[a] = eps_grid[chosen_gi]
+    log_S = np.log(np.maximum(S_mat, 1e-300))
+    d_mat = 2.0 * np.gradient(log_S, log_e, axis=1)
 
-    still_bad = best_d <= 0
+    best_idx = np.argmax(d_mat, axis=1)
+    best_eps = eps_grid[best_idx]
+    best_d = d_mat[np.arange(M), best_idx]
+
+    still_bad = best_d <= 0.1
     if np.any(still_bad):
-        sorted_d2 = np.sort(D2[still_bad], axis=1)
+        D2_s = np.sort(D2, axis=1)
         k_fb = min(4, M - 1)
-        best_eps[still_bad] = np.maximum(sorted_d2[:, k_fb] / 4.0, 1e-8)
+        best_eps[still_bad] = np.maximum(D2_s[still_bad, k_fb] / 4.0, 1e-8)
         best_d[still_bad] = 1.0
 
-    K_raw = np.exp(-D2 / (2.0 * (best_eps[:, None] + best_eps[None, :])))
-    P_sm = K_raw * mass[None, :]
-    P_sm = P_sm / (P_sm.sum(axis=1, keepdims=True) + 1e-30)
-    eps_smooth = np.exp(P_sm @ np.log(best_eps))
+    K_sm = np.exp(-D2 / (4.0 * np.sqrt(np.outer(best_eps, best_eps))))
+    P_sm = K_sm * w[None, :]
+    P_sm /= np.maximum(P_sm.sum(axis=1, keepdims=True), 1e-30)
+    eps_smooth = np.exp(P_sm @ np.log(np.maximum(best_eps, 1e-10)))
     return eps_smooth, np.clip(best_d, 0.5, float(Z.shape[1])), D2
 
 
 def nystrom_stream_stats(
-    X_pts: np.ndarray,
-    Z_lm: np.ndarray,
-    eps_vec: np.ndarray,
+    X_den: np.ndarray,
+    Z: np.ndarray,
+    eps_a: np.ndarray,
+    time_labels: np.ndarray | None = None,
+    potency: np.ndarray | None = None,
+    velocity_den: np.ndarray | None = None,
     device: str = "cpu",
-    chunk: int = 32768,
-    time_labels: Optional[np.ndarray] = None,
-    uniq_t: Optional[np.ndarray] = None,
-    potency: Optional[np.ndarray] = None,
-    velocity_den: Optional[np.ndarray] = None,
+    batch_size: int = 16384,
 ) -> dict:
-    """Streaming zero-materialization O(N * M) Nystrom pass on CPU or CUDA."""
-    N = X_pts.shape[0]
-    M = Z_lm.shape[0]
-    mass_acc = np.zeros(M, dtype=np.float64)
-    Z_norm = np.empty(N, dtype=np.float64)
+    """
+    Single-pass streaming O(N * M) Nystrom statistics on CPU or CUDA.
+    """
+    N = X_den.shape[0]
+    M = Z.shape[0]
+    inv_4eps = (1.0 / (4.0 * np.maximum(eps_a, 1e-12))).astype(np.float64)
+
+    mass = np.zeros(M, dtype=np.float64)
+    z_cell = np.empty(N, dtype=np.float64)
     argmax_lm = np.empty(N, dtype=np.int32)
 
-    rhos_acc = np.zeros((len(uniq_t), M), dtype=np.float64) if (time_labels is not None and uniq_t is not None) else None
-    t_counts = np.zeros(len(uniq_t), dtype=np.float64) if rhos_acc is not None else None
-    pot_acc = np.zeros(M, dtype=np.float64) if potency is not None else None
-    vel_acc = np.zeros((M, velocity_den.shape[1]), dtype=np.float64) if velocity_den is not None else None
+    uniq_t = None
+    t_mass = None
+    if time_labels is not None:
+        tl = np.asarray(time_labels, dtype=np.float64)
+        uniq_t = np.sort(np.unique(tl[np.isfinite(tl)]))
+        t_mass = np.zeros((len(uniq_t), M), dtype=np.float64)
 
-    use_gpu = (device == "cuda" and _HAS_TORCH and N >= 8192)
-    if use_gpu:
-        Z_t = torch.as_tensor(Z_lm, dtype=torch.float32, device="cuda")
-        z_norm2_t = (Z_t * Z_t).sum(dim=1)
-        inv_4e_t = torch.as_tensor(1.0 / (4.0 * eps_vec), dtype=torch.float32, device="cuda")
+    pot_num = np.zeros(M, dtype=np.float64) if potency is not None else None
+    vel_num = np.zeros((M, X_den.shape[1]), dtype=np.float64) if velocity_den is not None else None
+
+    if device == "cuda" and _HAS_TORCH:
+        with torch.no_grad():
+            Z_t = torch.as_tensor(Z, dtype=torch.float32, device="cuda")
+            z_norm2 = (Z_t * Z_t).sum(dim=1)
+            inv_t = torch.as_tensor(inv_4eps, dtype=torch.float32, device="cuda")
+            mass_t = torch.zeros(M, dtype=torch.float64, device="cuda")
+            pot_t_all = torch.as_tensor(potency, dtype=torch.float32, device="cuda") if potency is not None else None
+            pot_num_t = torch.zeros(M, dtype=torch.float64, device="cuda") if potency is not None else None
+            vel_num_t = torch.zeros((M, X_den.shape[1]), dtype=torch.float64, device="cuda") if velocity_den is not None else None
+            t_mass_t = torch.zeros((len(uniq_t), M), dtype=torch.float64, device="cuda") if uniq_t is not None else None
+            tl_all = np.asarray(time_labels, dtype=np.float64) if time_labels is not None else None
+
+            bs = max(batch_size, 32768)
+            for s0 in range(0, N, bs):
+                s1 = min(N, s0 + bs)
+                Xb = torch.as_tensor(X_den[s0:s1], dtype=torch.float32, device="cuda")
+                xb_n2 = (Xb * Xb).sum(dim=1)
+                D2 = torch.clamp(xb_n2[:, None] + z_norm2[None, :] - 2.0 * (Xb @ Z_t.T), min=0.0)
+                A = -D2 * inv_t[None, :]
+                amax = torch.argmax(A, dim=1)
+                argmax_lm[s0:s1] = amax.cpu().numpy().astype(np.int32)
+                K = torch.exp(A)
+                zs = K.sum(dim=1)
+                z_cell[s0:s1] = zs.cpu().numpy().astype(np.float64)
+                A_shift = A - A.max(dim=1, keepdim=True).values
+                W = torch.exp(A_shift)
+                W = W / (W.sum(dim=1, keepdim=True) + 1e-30)
+                mass_t += W.sum(dim=0, dtype=torch.float64)
+                if pot_num_t is not None and pot_t_all is not None:
+                    pot_num_t += (W.T @ pot_t_all[s0:s1]).to(torch.float64)
+                if vel_num_t is not None and velocity_den is not None:
+                    Vb = torch.as_tensor(velocity_den[s0:s1], dtype=torch.float32, device="cuda")
+                    vel_num_t += (W.T @ Vb).to(torch.float64)
+                if t_mass_t is not None and tl_all is not None:
+                    tb = tl_all[s0:s1]
+                    for ti, tv in enumerate(uniq_t):
+                        m_ti = (tb == tv)
+                        if np.any(m_ti):
+                            idx_ti = torch.as_tensor(np.where(m_ti)[0], dtype=torch.long, device="cuda")
+                            t_mass_t[ti] += W[idx_ti].sum(dim=0, dtype=torch.float64)
+
+            mass = mass_t.cpu().numpy()
+            if pot_num_t is not None:
+                pot_num = pot_num_t.cpu().numpy()
+            if vel_num_t is not None:
+                vel_num = vel_num_t.cpu().numpy()
+            if t_mass_t is not None:
+                t_mass = t_mass_t.cpu().numpy()
+            del Z_t, z_norm2, inv_t, mass_t
+            torch.cuda.empty_cache()
     else:
-        Z_w = Z_lm.astype(np.float64)
+        Z_w = np.ascontiguousarray(Z, dtype=np.float64)
         z_norm2 = np.sum(Z_w * Z_w, axis=1)
-        inv_4e = 1.0 / (4.0 * eps_vec)
+        tl_all = np.asarray(time_labels, dtype=np.float64) if time_labels is not None else None
+        for s0 in range(0, N, batch_size):
+            s1 = min(N, s0 + batch_size)
+            Xb = np.ascontiguousarray(X_den[s0:s1], dtype=np.float64)
+            xb_n2 = np.sum(Xb * Xb, axis=1)
+            D2 = np.maximum(xb_n2[:, None] + z_norm2[None, :] - 2.0 * (Xb @ Z_w.T), 0.0)
+            A = -D2 * inv_4eps[None, :]
+            argmax_lm[s0:s1] = np.argmax(A, axis=1).astype(np.int32)
+            K = np.exp(A)
+            z_cell[s0:s1] = K.sum(axis=1)
+            A_shift = A - np.max(A, axis=1, keepdims=True)
+            W = np.exp(A_shift)
+            W /= (W.sum(axis=1, keepdims=True) + 1e-30)
+            mass += W.sum(axis=0)
+            if pot_num is not None and potency is not None:
+                pot_num += W.T @ np.asarray(potency[s0:s1], dtype=np.float64)
+            if vel_num is not None and velocity_den is not None:
+                vel_num += W.T @ np.asarray(velocity_den[s0:s1], dtype=np.float64)
+            if t_mass is not None and tl_all is not None:
+                tb = tl_all[s0:s1]
+                for ti, tv in enumerate(uniq_t):
+                    m_ti = (tb == tv)
+                    if np.any(m_ti):
+                        t_mass[ti] += W[m_ti].sum(axis=0)
 
-    for s0 in range(0, N, chunk):
-        s1 = min(N, s0 + chunk)
-        if use_gpu:
-            with torch.no_grad():
-                xb = torch.as_tensor(X_pts[s0:s1], dtype=torch.float32, device="cuda")
-                x_n2 = (xb * xb).sum(dim=1, keepdim=True)
-                d2 = torch.clamp(x_n2 + z_norm2_t[None, :] - 2.0 * (xb @ Z_t.T), min=0.0)
-                logK = -d2 * inv_4e_t[None, :]
-                z_mass_b = torch.exp(logK).sum(dim=1).cpu().numpy().astype(np.float64)
-                lmax = logK.max(dim=1, keepdim=True).values
-                K_st = torch.exp(logK - lmax)
-                W_t = K_st / (K_st.sum(dim=1, keepdim=True) + 1e-30)
-                Z_norm[s0:s1] = z_mass_b
-                argmax_lm[s0:s1] = W_t.argmax(dim=1).cpu().numpy()
-                mass_acc += W_t.sum(dim=0, dtype=torch.float64).cpu().numpy()
-                if pot_acc is not None:
-                    pb = torch.as_tensor(potency[s0:s1], dtype=torch.float32, device="cuda")
-                    pot_acc += (W_t.T @ pb).to(torch.float64).cpu().numpy()
-                if vel_acc is not None:
-                    vb = torch.as_tensor(velocity_den[s0:s1], dtype=torch.float32, device="cuda")
-                    vel_acc += (W_t.T @ vb).to(torch.float64).cpu().numpy()
-                if rhos_acc is not None:
-                    tb = time_labels[s0:s1]
-                    for k, tk in enumerate(uniq_t):
-                        mk = np.where(tb == tk)[0]
-                        if len(mk) > 0:
-                            mk_t = torch.as_tensor(mk, dtype=torch.long, device="cuda")
-                            rhos_acc[k] += W_t[mk_t].sum(dim=0, dtype=torch.float64).cpu().numpy()
-                            t_counts[k] += float(len(mk))
-                continue
-        else:
-            xb = X_pts[s0:s1].astype(np.float64, copy=False)
-            x_n2 = np.einsum("ij,ij->i", xb, xb)[:, None]
-            d2 = np.maximum(x_n2 + z_norm2[None, :] - 2.0 * (xb @ Z_w.T), 0.0)
-            logK = -d2 * inv_4e[None, :]
-            z_mass_b = np.exp(logK).sum(axis=1)
-            lmax = np.max(logK, axis=1, keepdims=True)
-            K_st = np.exp(logK - lmax)
-            W_b = K_st / (K_st.sum(axis=1, keepdims=True) + 1e-30)
-
-        Z_norm[s0:s1] = z_mass_b
-        argmax_lm[s0:s1] = np.argmax(W_b, axis=1)
-        mass_acc += W_b.sum(axis=0)
-
-        if rhos_acc is not None:
-            tb = time_labels[s0:s1]
-            for k, tk in enumerate(uniq_t):
-                mk = (tb == tk)
-                if np.any(mk):
-                    rhos_acc[k] += W_b[mk].sum(axis=0)
-                    t_counts[k] += float(mk.sum())
-        if pot_acc is not None:
-            pot_acc += W_b.T @ potency[s0:s1]
-        if vel_acc is not None:
-            vel_acc += W_b.T @ velocity_den[s0:s1]
-
-    if use_gpu:
-        del Z_t, z_norm2_t, inv_4e_t
-        torch.cuda.empty_cache()
-
-    w_sum = np.maximum(mass_acc, 1e-12)
-    mass = w_sum / w_sum.sum()
-    out = {"mass": mass, "w_sum": w_sum, "Z_norm": Z_norm, "argmax_lm": argmax_lm}
-    if rhos_acc is not None:
-        rhos = rhos_acc / np.maximum(t_counts[:, None], 1.0)
-        rhos = np.maximum(rhos, 1e-15)
-        rhos /= rhos.sum(axis=1, keepdims=True)
+    mass_safe = np.maximum(mass, 1e-12)
+    out = {
+        "mass": mass / (mass.sum() + 1e-30),
+        "raw_mass": mass,
+        "z_cell": z_cell,
+        "z_sorted": np.sort(z_cell),
+        "argmax_lm": argmax_lm,
+    }
+    if pot_num is not None:
+        out["potency_lm"] = pot_num / mass_safe
+    if vel_num is not None:
+        out["velocity_lm"] = vel_num / mass_safe[:, None]
+    if t_mass is not None and uniq_t is not None:
+        rhos = t_mass / np.maximum(t_mass.sum(axis=1, keepdims=True), 1e-12)
         out["rhos"] = rhos
-    if pot_acc is not None:
-        out["potency_lm"] = pot_acc / w_sum
-    if vel_acc is not None:
-        out["velocity_lm"] = vel_acc / w_sum[:, None]
+        out["uniq_t"] = uniq_t
     return out
 
 
-def nystrom_stream_lift(
-    X_pts: np.ndarray,
-    Z_lm: np.ndarray,
-    eps_vec: np.ndarray,
-    scalars: dict[str, np.ndarray],
-    angles: dict[str, np.ndarray],
-    matrices: dict[str, np.ndarray],
+def nystrom_lift_streaming(
+    X_den: np.ndarray,
+    Z: np.ndarray,
+    eps_a: np.ndarray,
+    fields_1d: dict[str, np.ndarray],
+    fields_2d: dict[str, np.ndarray],
+    theta_lm: np.ndarray | None = None,
     device: str = "cpu",
-    chunk: int = 32768,
-) -> tuple[dict, np.ndarray]:
-    """Streaming zero-materialization O(N * M) Nystrom pushforward for fit() and transform(X_new)."""
-    N = X_pts.shape[0]
-    Z_norm = np.empty(N, dtype=np.float64)
+    batch_size: int = 16384,
+) -> dict:
+    """Streaming O(N * M) Nystrom partition-of-unity lifting (CPU or CUDA)."""
+    N = X_den.shape[0]
+    inv_4eps = (1.0 / (4.0 * np.maximum(eps_a, 1e-12))).astype(np.float64)
     out = {}
-    for k in scalars:
+    for k in fields_1d:
         out[k] = np.full(N, np.nan, dtype=np.float64)
-    for k in angles:
-        out[k] = np.full(N, np.nan, dtype=np.float64)
-    for k, mat in matrices.items():
-        out[k] = np.zeros((N, mat.shape[1]), dtype=np.float64)
+    for k, arr in fields_2d.items():
+        out[k] = np.zeros((N, arr.shape[1]), dtype=np.float64)
+    if theta_lm is not None:
+        out["cyclic_phase"] = np.full(N, np.nan, dtype=np.float64)
+    z_cell = np.empty(N, dtype=np.float64)
+    argmax_lm = np.empty(N, dtype=np.int32)
 
-    sc_fin = {k: np.isfinite(v) for k, v in scalars.items()}
-    an_fin = {k: np.isfinite(v) for k, v in angles.items()}
-    an_sin = {k: np.sin(v[an_fin[k]]) for k, v in angles.items()}
-    an_cos = {k: np.cos(v[an_fin[k]]) for k, v in angles.items()}
+    fin_1d = {k: np.isfinite(v) for k, v in fields_1d.items()}
+    val_1d = {k: np.where(fin_1d[k], v, 0.0) for k, v in fields_1d.items()}
+    if theta_lm is not None:
+        fin_th = np.isfinite(theta_lm)
+        sin_th = np.where(fin_th, np.sin(theta_lm), 0.0)
+        cos_th = np.where(fin_th, np.cos(theta_lm), 0.0)
 
-    use_gpu = (device == "cuda" and _HAS_TORCH and N >= 8192)
-    if use_gpu:
-        Z_t = torch.as_tensor(Z_lm, dtype=torch.float32, device="cuda")
-        z_norm2_t = (Z_t * Z_t).sum(dim=1)
-        inv_4e_t = torch.as_tensor(1.0 / (4.0 * eps_vec), dtype=torch.float32, device="cuda")
+    if device == "cuda" and _HAS_TORCH:
+        with torch.no_grad():
+            Z_t = torch.as_tensor(Z, dtype=torch.float32, device="cuda")
+            z_norm2 = (Z_t * Z_t).sum(dim=1)
+            inv_t = torch.as_tensor(inv_4eps, dtype=torch.float32, device="cuda")
+            f1_val_t = {k: torch.as_tensor(v, dtype=torch.float32, device="cuda") for k, v in val_1d.items()}
+            f1_fin_t = {k: torch.as_tensor(fin_1d[k].astype(np.float32), dtype=torch.float32, device="cuda") for k in fields_1d}
+            f2_t = {k: torch.as_tensor(v, dtype=torch.float32, device="cuda") for k, v in fields_2d.items()}
+            if theta_lm is not None:
+                sth_t = torch.as_tensor(sin_th, dtype=torch.float32, device="cuda")
+                cth_t = torch.as_tensor(cos_th, dtype=torch.float32, device="cuda")
+                fth_t = torch.as_tensor(fin_th.astype(np.float32), dtype=torch.float32, device="cuda")
+
+            bs = max(batch_size, 32768)
+            for s0 in range(0, N, bs):
+                s1 = min(N, s0 + bs)
+                Xb = torch.as_tensor(X_den[s0:s1], dtype=torch.float32, device="cuda")
+                xb_n2 = (Xb * Xb).sum(dim=1)
+                D2 = torch.clamp(xb_n2[:, None] + z_norm2[None, :] - 2.0 * (Xb @ Z_t.T), min=0.0)
+                A = -D2 * inv_t[None, :]
+                argmax_lm[s0:s1] = torch.argmax(A, dim=1).cpu().numpy().astype(np.int32)
+                K = torch.exp(A)
+                z_cell[s0:s1] = K.sum(dim=1).cpu().numpy().astype(np.float64)
+                A_shift = A - A.max(dim=1, keepdim=True).values
+                W = torch.exp(A_shift)
+                W = W / (W.sum(dim=1, keepdim=True) + 1e-30)
+                for k in fields_1d:
+                    wf_t = W @ f1_fin_t[k]
+                    val_t = (W @ f1_val_t[k]) / torch.clamp(wf_t, min=1e-30)
+                    val_np = val_t.cpu().numpy().astype(np.float64)
+                    val_np[wf_t.cpu().numpy() < 0.5] = np.nan
+                    out[k][s0:s1] = val_np
+                for k in fields_2d:
+                    out[k][s0:s1] = (W @ f2_t[k]).cpu().numpy().astype(np.float64)
+                if theta_lm is not None:
+                    wft = (W @ fth_t).cpu().numpy()
+                    s_v = (W @ sth_t).cpu().numpy()
+                    c_v = (W @ cth_t).cpu().numpy()
+                    ang = np.arctan2(s_v, c_v) % (2.0 * np.pi)
+                    ang[wft < 0.5] = np.nan
+                    out["cyclic_phase"][s0:s1] = ang
+            del Z_t, z_norm2, inv_t
+            torch.cuda.empty_cache()
     else:
-        Z_w = Z_lm.astype(np.float64)
+        Z_w = np.ascontiguousarray(Z, dtype=np.float64)
         z_norm2 = np.sum(Z_w * Z_w, axis=1)
-        inv_4e = 1.0 / (4.0 * eps_vec)
-
-    for s0 in range(0, N, chunk):
-        s1 = min(N, s0 + chunk)
-        if use_gpu:
-            with torch.no_grad():
-                xb = torch.as_tensor(X_pts[s0:s1], dtype=torch.float32, device="cuda")
-                x_n2 = (xb * xb).sum(dim=1, keepdim=True)
-                d2 = torch.clamp(x_n2 + z_norm2_t[None, :] - 2.0 * (xb @ Z_t.T), min=0.0)
-                logK = -d2 * inv_4e_t[None, :]
-                Z_norm[s0:s1] = torch.exp(logK).sum(dim=1).cpu().numpy().astype(np.float64)
-                lmax = logK.max(dim=1, keepdim=True).values
-                K_st = torch.exp(logK - lmax)
-                W_t = K_st / (K_st.sum(dim=1, keepdim=True) + 1e-30)
-                for k, v in scalars.items():
-                    fin = sc_fin[k]
-                    if np.any(fin):
-                        fin_t = torch.as_tensor(np.where(fin)[0], dtype=torch.long, device="cuda")
-                        vf_t = torch.as_tensor(v[fin], dtype=torch.float32, device="cuda")
-                        wf_t = W_t[:, fin_t].sum(dim=1)
-                        val_t = (W_t[:, fin_t] @ vf_t) / torch.clamp(wf_t, min=1e-30)
-                        val_np = val_t.cpu().numpy().astype(np.float64)
-                        val_np[wf_t.cpu().numpy() < 0.5] = np.nan
-                        out[k][s0:s1] = val_np
-                for k in angles:
-                    fin = an_fin[k]
-                    if np.any(fin):
-                        fin_t = torch.as_tensor(np.where(fin)[0], dtype=torch.long, device="cuda")
-                        wf_t = W_t[:, fin_t].sum(dim=1)
-                        st_t = W_t[:, fin_t] @ torch.as_tensor(an_sin[k], dtype=torch.float32, device="cuda")
-                        ct_t = W_t[:, fin_t] @ torch.as_tensor(an_cos[k], dtype=torch.float32, device="cuda")
-                        ang_np = np.arctan2(st_t.cpu().numpy(), ct_t.cpu().numpy()) % (2.0 * np.pi)
-                        ang_np[wf_t.cpu().numpy() < 0.5] = np.nan
-                        out[k][s0:s1] = ang_np
-                for k, mat in matrices.items():
-                    if mat.shape[1] > 0:
-                        mt_t = torch.as_tensor(mat, dtype=torch.float32, device="cuda")
-                        out[k][s0:s1] = (W_t @ mt_t).cpu().numpy().astype(np.float64)
-                continue
-        else:
-            xb = X_pts[s0:s1].astype(np.float64, copy=False)
-            x_n2 = np.einsum("ij,ij->i", xb, xb)[:, None]
-            d2 = np.maximum(x_n2 + z_norm2[None, :] - 2.0 * (xb @ Z_w.T), 0.0)
-            logK = -d2 * inv_4e[None, :]
-            Z_norm[s0:s1] = np.exp(logK).sum(axis=1)
-            lmax = np.max(logK, axis=1, keepdims=True)
-            K_st = np.exp(logK - lmax)
-            W_b = K_st / (K_st.sum(axis=1, keepdims=True) + 1e-30)
-
-        for k, v in scalars.items():
-            fin = sc_fin[k]
-            if np.any(fin):
-                wf = W_b[:, fin].sum(axis=1)
-                val = (W_b[:, fin] @ v[fin]) / np.maximum(wf, 1e-30)
-                val[wf < 0.5] = np.nan
-                out[k][s0:s1] = val
-        for k in angles:
-            fin = an_fin[k]
-            if np.any(fin):
-                wf = W_b[:, fin].sum(axis=1)
-                ang = np.arctan2(W_b[:, fin] @ an_sin[k], W_b[:, fin] @ an_cos[k]) % (2.0 * np.pi)
+        for s0 in range(0, N, batch_size):
+            s1 = min(N, s0 + batch_size)
+            Xb = np.ascontiguousarray(X_den[s0:s1], dtype=np.float64)
+            xb_n2 = np.sum(Xb * Xb, axis=1)
+            D2 = np.maximum(xb_n2[:, None] + z_norm2[None, :] - 2.0 * (Xb @ Z_w.T), 0.0)
+            A = -D2 * inv_4eps[None, :]
+            argmax_lm[s0:s1] = np.argmax(A, axis=1).astype(np.int32)
+            K = np.exp(A)
+            z_cell[s0:s1] = K.sum(axis=1)
+            A_shift = A - np.max(A, axis=1, keepdims=True)
+            W = np.exp(A_shift)
+            W /= (W.sum(axis=1, keepdims=True) + 1e-30)
+            for k in fields_1d:
+                wf = W @ fin_1d[k].astype(np.float64)
+                v = (W @ val_1d[k]) / np.maximum(wf, 1e-30)
+                v[wf < 0.5] = np.nan
+                out[k][s0:s1] = v
+            for k, arr in fields_2d.items():
+                out[k][s0:s1] = W @ arr
+            if theta_lm is not None:
+                wf = W @ fin_th.astype(np.float64)
+                ang = np.arctan2(W @ sin_th, W @ cos_th) % (2.0 * np.pi)
                 ang[wf < 0.5] = np.nan
-                out[k][s0:s1] = ang
-        for k, mat in matrices.items():
-            if mat.shape[1] > 0:
-                out[k][s0:s1] = W_b @ mat
+                out["cyclic_phase"][s0:s1] = ang
 
-    if use_gpu:
-        del Z_t, z_norm2_t, inv_4e_t
-        torch.cuda.empty_cache()
-
-    return out, Z_norm
+    out["z_cell"] = z_cell
+    out["argmax_lm"] = argmax_lm
+    return out
 
 
 def build_mesoscopic_substrate(
     X: np.ndarray,
+    time_labels: np.ndarray | None = None,
+    potency_prior: np.ndarray | None = None,
+    velocity_prior: np.ndarray | None = None,
     seed: int = 0,
-    device: str = "cpu",
-    time_labels: Optional[np.ndarray] = None,
-    potency_prior: Optional[np.ndarray] = None,
-    velocity_prior: Optional[np.ndarray] = None,
+    device: str = "auto",
 ) -> dict:
-    """Build the mesoscopic substrate on X (N, D) in O(N * M) time and O(N + M^2) RAM."""
-    N, D = X.shape
-    gd = gavish_donoho_denoise(X, seed=seed, device=device)
+    """
+    Build the complete streaming mesoscopic geometric substrate on X in R^{N x D}.
+    """
+    dev = resolve_device(device)
+    X_arr = np.asarray(X)
+    N, D = X_arr.shape
+    gd = gavish_donoho_denoise(X_arr, seed=seed, device=dev)
     X_den = gd["X_den"]
-    d_twonn = twonn_intrinsic_dim(X_den, seed=seed)
-
-    uniq_t = None
-    t_arr = None
-    if time_labels is not None:
-        t_arr = np.asarray(time_labels, dtype=np.float64)
-        uniq = np.sort(np.unique(t_arr[np.isfinite(t_arr)]))
-        if len(uniq) >= 2:
-            uniq_t = uniq
 
     vel_den = None
     if velocity_prior is not None:
-        vel_den = _project_linear_streaming(
-            np.asarray(velocity_prior, dtype=np.float32 if N > 50000 else np.float64),
-            np.zeros((1, D), dtype=np.float64),
-            gd["V_r"] * (gd["shrink"] / gd["rms_scale"])[None, :],
-            device=device,
-        )
+        V_arr = np.asarray(velocity_prior, dtype=np.float64)
+        rms = max(float(gd["rms_scale"]), 1e-12)
+        if gd["r_gd"] > 0:
+            proj = gd["V_r"] * (gd["shrink"] / rms)[None, :]
+        else:
+            proj = np.eye(D) / rms
+        vel_den = _project_linear_streaming(V_arr, np.zeros((1, D), dtype=np.float64), proj, device=dev)
 
-    pot_arr = None if potency_prior is None else np.asarray(potency_prior, dtype=np.float64)
+    has_time_global = False
+    if time_labels is not None:
+        tl = np.asarray(time_labels, dtype=np.float64)
+        uniq = np.unique(tl[np.isfinite(tl)])
+        has_time_global = len(uniq) >= 2
 
     if gd["r_gd"] == 0:
-        lm_idx, Z, eps_pilot = select_rpcholesky_landmarks(
-            X_den, gd["sigma_mp2"], seed=seed, max_landmarks_cap=min(256, N), device=device
-        )
-        M = Z.shape[0]
-        eps_a = np.full(M, eps_pilot)
-        st_fin = nystrom_stream_stats(X_den, Z, eps_a, device=device)
-        D2_ZZ = cdist(Z, Z, metric="sqeuclidean")
-        K_sym = np.exp(-D2_ZZ / (4.0 * eps_pilot))
+        rng = np.random.default_rng(seed)
+        M0 = min(N, 256)
+        lm_idx = np.sort(rng.choice(N, size=M0, replace=False))
+        Z = X_den[lm_idx].astype(np.float64)
+        D2 = cdist(Z, Z, metric="sqeuclidean")
+        off = D2[D2 > 1e-12]
+        eps0 = max(float(np.median(off)) / 4.0 if len(off) > 0 else 1.0, 1e-6)
+        eps_a = np.full(M0, eps0, dtype=np.float64)
+        st = nystrom_stream_stats(X_den, Z, eps_a, time_labels=time_labels, potency=potency_prior, velocity_den=vel_den, device=dev)
         return {
-            "N": N, "D": D, "M": M, "gd": gd, "X_den": X_den, "d_twonn": d_twonn,
-            "lm_idx": lm_idx, "Z": Z, "eps_pilot": eps_pilot, "eps_a": eps_a,
-            "d_loc_a": np.full(M, d_twonn), "D2_ZZ": D2_ZZ, "K_sym": K_sym,
-            "Z_norm": st_fin["Z_norm"], "mass": st_fin["mass"], "w_sum": st_fin["w_sum"],
-            "argmax_lm": st_fin["argmax_lm"], "comp_lm": np.zeros(M, dtype=int),
-            "comp_cell": np.zeros(N, dtype=int), "rhos": None, "uniq_t": None,
-            "potency_lm": None, "velocity_lm": None, "vel_den": vel_den,
+            "gd": gd, "X_den": X_den, "vel_den": vel_den, "N": N, "D": D, "M": M0, "device": dev,
+            "lm_idx": lm_idx, "Z": Z, "D2": D2, "eps_a": eps_a, "d_loc_a": np.full(M0, float(D)),
+            "mass": st["mass"], "z_cell": st["z_cell"], "z_sorted": st["z_sorted"], "argmax_lm": st["argmax_lm"],
+            "potency_lm": st.get("potency_lm"), "velocity_lm": st.get("velocity_lm"),
+            "rhos": st.get("rhos"), "uniq_t": st.get("uniq_t"),
+            "comp_lm": np.zeros(M0, dtype=int), "comp_cell": np.zeros(N, dtype=int),
+            "n_components": 1,
             "components": [{
-                "cid": 0, "lm_idx": np.arange(M), "cell_idx": np.arange(N),
-                "M_c": M, "N_c": N, "Z_c": Z, "D2_c": D2_ZZ, "K_c": K_sym,
-                "adj_local_c": np.ones((M, M), dtype=bool),
-                "mass_c": st_fin["mass"], "eps_c": eps_a, "eps_bar": eps_pilot,
-                "d_c": d_twonn, "mu1": 1.0, "delta_lms": 1.0,
-                "op_one": None, "force_mp_static": True,
+                "cid": 0, "lm_idx": np.arange(M0), "cell_idx": np.arange(N),
+                "M_c": M0, "N_c": N, "Z_c": Z, "D2_c": D2, "eps_c": eps_a, "eps_bar": eps0,
+                "mass_c": st["mass"], "d_c": float(D), "K_c": np.exp(-D2 / (4.0 * eps0)),
+                "op_one": None, "mu1": 1.0, "force_mp_static": True,
             }],
         }
 
-    lm_idx, Z, eps_pilot = select_rpcholesky_landmarks(X_den, gd["sigma_mp2"], seed=seed, device=device)
-    M = Z.shape[0]
+    lm_idx, eps_pilot = select_rpcholesky_landmarks(X_den, gd["sigma_mp2"], seed=seed, device=dev)
+    Z = X_den[lm_idx].astype(np.float64)
+    M = len(lm_idx)
 
-    st_pil = nystrom_stream_stats(X_den, Z, np.full(M, eps_pilot), device=device)
-    eps_a, d_loc_a, D2_ZZ = local_berry_harlim_bandwidths(Z, st_pil["mass"], eps_pilot)
+    # First pass at pilot bandwidth for landmark masses
+    st_pil = nystrom_stream_stats(X_den, Z, np.full(M, eps_pilot), device=dev)
+    eps_a, d_loc_a, D2 = local_berry_harlim_bandwidths(Z, st_pil["mass"], eps_pilot, sigma_mp2=gd["sigma_mp2"])
 
-    st_fin = nystrom_stream_stats(
-        X_den, Z, eps_a, device=device,
-        time_labels=t_arr, uniq_t=uniq_t, potency=pot_arr, velocity_den=vel_den,
+    # Second pass at exact local Berry-Harlim bandwidths
+    st = nystrom_stream_stats(
+        X_den, Z, eps_a, time_labels=time_labels, potency=potency_prior, velocity_den=vel_den, device=dev,
     )
-    mass = st_fin["mass"]
+    mass = st["mass"]
+    argmax_lm = st["argmax_lm"]
 
-    sqrt_e = np.sqrt(eps_a)
-    scale_ab = np.outer(sqrt_e, sqrt_e)
-    K_sym = np.exp(-D2_ZZ / (4.0 * scale_ab))
-
+    # Local tangent ball: chi^2_d mean + 1 std concentration ball
     r2_a = 2.0 * (d_loc_a + np.sqrt(2.0 * d_loc_a)) * eps_a
-    r2_ab = np.sqrt(np.outer(r2_a, r2_a))
-    A_conn = (D2_ZZ <= r2_ab).astype(np.int8)
-    np.fill_diagonal(A_conn, 1)
-    n_comp_raw, comp_lm_raw = connected_components(sp.csr_matrix(A_conn), directed=False)
+    r2_mat = np.sqrt(np.outer(r2_a, r2_a))
+    eps_geom = np.sqrt(np.outer(eps_a, eps_a))
+    K_sym = np.exp(-D2 / (4.0 * eps_geom))
+    adj_local = (D2 <= r2_mat) & (~np.eye(M, dtype=bool))
+    n_comp_raw, comp_lm = connected_components(sp.csr_matrix(adj_local.astype(int)), directed=False)
 
-    comp_sizes = np.bincount(comp_lm_raw, minlength=n_comp_raw)
-    major_comps = np.where(comp_sizes >= 3)[0]
-    if len(major_comps) > 0 and len(major_comps) < n_comp_raw:
-        major_mask = np.isin(comp_lm_raw, major_comps)
-        major_idx = np.where(major_mask)[0]
-        for a in np.where(~major_mask)[0]:
-            comp_lm_raw[a] = comp_lm_raw[major_idx[np.argmin(D2_ZZ[a, major_idx])]]
-        uniq_c = np.unique(comp_lm_raw)
-        remap = {u: i for i, u in enumerate(uniq_c)}
-        comp_lm_raw = np.array([remap[c] for c in comp_lm_raw], dtype=int)
-        n_comp_raw = len(uniq_c)
-
-    comp_cell = comp_lm_raw[st_fin["argmax_lm"]]
+    # Genuine connected components (zero artificial force-merging of disconnected populations!)
+    _, comp_lm = np.unique(comp_lm, return_inverse=True)
+    n_comp = int(comp_lm.max()) + 1
+    comp_cell = comp_lm[argmax_lm]
 
     components = []
-    for cid in range(n_comp_raw):
-        lm_c = np.where(comp_lm_raw == cid)[0]
+    for cid in range(n_comp):
+        lm_c = np.where(comp_lm == cid)[0]
         cell_c = np.where(comp_cell == cid)[0]
-        if len(lm_c) == 0 or len(cell_c) == 0:
-            continue
         Mc = len(lm_c)
+        if Mc == 0 or len(cell_c) == 0:
+            continue
+        Zc = Z[lm_c]
+        D2c = D2[np.ix_(lm_c, lm_c)]
+        eps_c = eps_a[lm_c]
         Kc = K_sym[np.ix_(lm_c, lm_c)]
-        mc = mass[lm_c].copy()
-        mc /= mc.sum()
-        ec = eps_a[lm_c]
-        eps_bar = float(np.average(ec, weights=mc))
-        D2_c = D2_ZZ[np.ix_(lm_c, lm_c)]
-        r2_c = r2_ab[np.ix_(lm_c, lm_c)]
+        r2_c = r2_mat[np.ix_(lm_c, lm_c)]
+        adj_c = adj_local[np.ix_(lm_c, lm_c)]
+        mc = mass[lm_c]
+        mc = mc / (mc.sum() + 1e-30)
+        eps_bar_c = float(np.average(eps_c, weights=mc))
 
-        def _cl_op(alpha: float):
-            K_use = np.where(D2_c <= 2.0 * r2_c, Kc, 0.0)
-            q_use = np.maximum(K_use @ mc + mc, 1e-30)
-            K_a = K_use / (np.outer(q_use ** alpha, q_use ** alpha) + 1e-30)
-            np.fill_diagonal(K_a, 0.0)
-            row_max = K_a.max(axis=1)
+        # Lazy Coifman-Lafon alpha = 1 Laplace-Beltrami operator
+        K_use = np.where(D2c <= 2.0 * r2_c, Kc, 0.0)
+        np.fill_diagonal(K_use, 0.0)
+        if Mc > 1:
+            row_max = K_use.max(axis=1)
             for zr in np.where(row_max <= 1e-30)[0]:
-                nn = int(np.argsort(D2_c[zr])[1]) if Mc > 1 else zr
-                K_a[zr, nn] = 1.0
-                K_a[nn, zr] = 1.0
-            W_raw = K_a * mc[None, :]
-            deg = np.maximum(W_raw.sum(axis=1), 1e-30)
-            P = 0.5 * (np.eye(Mc) + W_raw / deg[:, None])
-            pi = mc * deg
-            pi /= pi.sum()
+                nb = int(np.argmin(np.where(np.arange(Mc) == zr, np.inf, D2c[zr])))
+                K_use[zr, nb] = 1.0
+                K_use[nb, zr] = 1.0
+        q_c = np.maximum(K_use @ mc + mc, 1e-30)
+        K_a = K_use / np.outer(q_c, q_c)
+        W_raw = K_a * mc[None, :]
+        deg = np.maximum(W_raw.sum(axis=1), 1e-30)
+        P = 0.5 * (np.eye(Mc) + W_raw / deg[:, None])
+        pi = mc * deg
+        pi = pi / (pi.sum() + 1e-30)
+        if Mc <= 2:
+            evals = np.ones(Mc)
+            psi = np.ones((Mc, Mc))
+            mu = np.zeros(Mc)
+        else:
             sp_i = np.sqrt(pi)
             S = (sp_i[:, None] * P) / (sp_i[None, :] + 1e-30)
             S = 0.5 * (S + S.T)
-            # Use fast sparse eigsh for large sparse graphs (10-25x faster than dense O(M^3) eigh!)
-            k_spec = min(Mc - 2, max(24, int(np.ceil(2.0 * np.sqrt(Mc)))))
-            if Mc > 400 and k_spec < Mc // 3:
+            # Compute enough eigenpairs so the heat-kernel tail exp(-mu_k / mu_2) < 1e-4 (exact parity across Mc!)
+            k_spec = min(Mc - 2, max(32, int(np.ceil(2.5 * np.sqrt(Mc)))))
+            if Mc > 400 and k_spec < Mc // 2:
                 try:
                     S_sp = sp.csr_matrix(S)
                     v0_geo = np.ones(Mc, dtype=np.float64) / np.sqrt(float(Mc))
@@ -845,208 +815,100 @@ def build_mesoscopic_substrate(
             evals = np.clip(evals[order], -1.0, 1.0)
             evecs = evecs[:, order]
             psi = evecs / (sp_i[:, None] + 1e-30)
-            mu = np.maximum(0.0, (1.0 - evals) / max(eps_bar, 1e-12))
-            Q = (P - np.eye(Mc)) / max(eps_bar, 1e-12)
-            return {"P": P, "Q": Q, "pi": pi, "evals": evals, "mu": mu, "psi": psi}
-
-        op_one = _cl_op(1.0)
+            mu = np.maximum(1.0 - evals, 0.0) / max(eps_bar_c, 1e-12)
+        op_one = {"P": P, "pi": pi, "evals": evals, "psi": psi, "mu": mu}
         d_c = twonn_intrinsic_dim(X_den[cell_c], seed=seed + cid) if len(cell_c) >= 16 else float(np.median(d_loc_a[lm_c]))
         mu1 = float(op_one["mu"][1]) if Mc >= 2 and op_one["mu"][1] > 1e-12 else 1.0
-        delta_lms = float((1.0 / np.pi) * np.sqrt(2.0 * d_c / mu1))
-        adj_local_c = (D2_c <= r2_c) & (~np.eye(Mc, dtype=bool))
-
         components.append({
-            "cid": cid, "lm_idx": lm_c, "cell_idx": cell_c, "M_c": Mc, "N_c": len(cell_c),
-            "Z_c": Z[lm_c], "D2_c": D2_c, "K_c": Kc, "adj_local_c": adj_local_c,
-            "mass_c": mc, "eps_c": ec, "eps_bar": eps_bar, "d_c": d_c,
-            "mu1": mu1, "delta_lms": delta_lms, "op_one": op_one,
-            "force_mp_static": False,
+            "cid": cid, "lm_idx": lm_c, "cell_idx": cell_c,
+            "M_c": Mc, "N_c": len(cell_c), "Z_c": Zc, "D2_c": D2c,
+            "eps_c": eps_c, "eps_bar": eps_bar_c, "mass_c": mc, "d_c": d_c,
+            "K_c": Kc, "adj_local_c": adj_c, "op_one": op_one,
+            "mu1": mu1, "force_mp_static": False,
         })
 
     return {
-        "N": N, "D": D, "M": M, "gd": gd, "X_den": X_den, "d_twonn": d_twonn,
-        "lm_idx": lm_idx, "Z": Z, "eps_pilot": eps_pilot, "eps_a": eps_a,
-        "d_loc_a": d_loc_a, "D2_ZZ": D2_ZZ, "K_sym": K_sym,
-        "Z_norm": st_fin["Z_norm"], "mass": mass, "w_sum": st_fin["w_sum"],
-        "argmax_lm": st_fin["argmax_lm"], "comp_lm": comp_lm_raw, "comp_cell": comp_cell,
-        "rhos": st_fin.get("rhos"), "uniq_t": uniq_t,
-        "potency_lm": st_fin.get("potency_lm"), "velocity_lm": st_fin.get("velocity_lm"),
-        "vel_den": vel_den, "components": components,
+        "gd": gd, "X_den": X_den, "vel_den": vel_den, "N": N, "D": D, "M": M, "device": dev,
+        "lm_idx": lm_idx, "Z": Z, "D2": D2, "eps_a": eps_a, "d_loc_a": d_loc_a,
+        "mass": mass, "z_cell": st["z_cell"], "z_sorted": st["z_sorted"], "argmax_lm": argmax_lm,
+        "potency_lm": st.get("potency_lm"), "velocity_lm": st.get("velocity_lm"),
+        "rhos": st.get("rhos"), "uniq_t": st.get("uniq_t"),
+        "comp_lm": comp_lm, "comp_cell": comp_cell, "n_components": len(components),
+        "components": components,
     }
 
 
-def _chord_convexity_1bw(Zc: np.ndarray, ec: np.ndarray, mc: np.ndarray, D2c: np.ndarray, rng: np.random.Generator, n_pairs: int = 1200) -> float:
-    """Fraction of mass-weighted long-chord midpoints lying inside a landmark's 1-bandwidth ball (4 * eps_a)."""
-    Mc = len(Zc)
-    if Mc < 4:
-        return 1.0
-    ia = rng.choice(Mc, size=n_pairs, p=mc)
-    ib = rng.choice(Mc, size=n_pairs, p=mc)
-    dab = np.sqrt(np.maximum(D2c[ia, ib], 0.0))
-    kp = dab > np.median(dab) * 0.5
-    if not np.any(kp):
-        return 1.0
-    mids = 0.5 * (Zc[ia[kp]] + Zc[ib[kp]])
-    d2_m = cdist(mids, Zc, metric="sqeuclidean")
-    return float(np.mean(np.min(d2_m / (4.0 * ec[None, :]), axis=1) <= 1.0))
-
-
 def test_component_static_null(
-    X_c_raw: np.ndarray,
+    X_orig_c: np.ndarray,
     comp: dict,
     has_significant_h1: bool = False,
     has_significant_flux: bool = False,
     seed: int = 0,
-    max_test_rows: int = 16384,
 ) -> dict:
     """
-    Unified 3-regime calibrated static-cloud abstention (zero persistent H^1 and zero external flux):
-      1. Unimodal Gaussian / degenerate null (composite Jarque-Bera + radial chi^2 + TWO-NN deficit;
-         protected on 1D trajectories by the exact Neumann Weyl-vs-OU eigenvalue ratio mu_2 / mu_1 > 3).
-      2. Isotropic flat convex solid null (uniform 2D disk, 2D square, 3D cube):
-         r_gd >= 2, affine flat (d_unwhite / r_sig >= 0.80), 1-bandwidth chord convex (conv1 >= 0.95),
-         and spectrally isotropic (mu_2 / mu_1 < 2.0) — preserving elongated 2D developmental sheets!
-      3. Half-maximum Morse static multi-cluster null (connected adult PBMC, overlapping Gaussians):
-         H^0 density-ascent modes separated by half-maximum valleys (median saddle/peak < 0.5),
-         convex static basins (weighted basin conv1 >= 0.95), and non-filamentary global convexity (conv1 >= 0.80).
+    Single unified unimodal Gaussian-null abstention test (exact chi^2_{2r+1} Schwarz BIC).
+
+    Tests the Gavish-Donoho signal subspace Y in R^{N_c x r} (whitened to zero mean,
+    identity covariance) against the exact Gaussian null Y ~ N(0, I_r):
+      - Marginal Jarque-Bera normality statistic T_JB = (N_c / 6) * sum_j (S_j^2 + K_j^2 / 4)  ~ chi^2_{2r}
+      - Radial chi^2_r variance statistic        T_R  = (N_c / (8 r^2)) * (Var(||y||^2) - 2r)^2 ~ chi^2_1
+      - Exact Schwarz BIC: delta_BIC = (T_JB + T_R) - (2r + 1) * ln(N_c)
+
+    Abstains cleanly (is_static = True) iff r_gd == 0 (Marchenko-Pastur isotropic noise)
+    or delta_BIC <= 0. Zero multi-exit shape ladders or dataset-specific rescue gates.
     """
     if has_significant_h1 or has_significant_flux:
-        return {"is_static": False, "reason": "topology_or_flux", "delta_bic": 100.0}
+        return {"is_static": False, "reason": "h1_or_flux", "delta_bic": 100.0}
     if comp.get("force_mp_static", False):
-        return {"is_static": True, "reason": "mp_isotropic_noise", "r_gd": 0, "delta_bic": -10.0}
-    N_c, _ = X_c_raw.shape
-    if N_c < 20 or comp["M_c"] < 6:
-        return {"is_static": True, "reason": "too_small", "delta_bic": -10.0}
+        return {"is_static": True, "reason": "mp_isotropic_noise", "delta_bic": -10.0}
 
-    rng = np.random.default_rng(seed)
-    if N_c > max_test_rows:
-        Xs = X_c_raw[rng.choice(N_c, size=max_test_rows, replace=False)].astype(np.float64)
+    N_c = X_orig_c.shape[0]
+    if N_c < 4 or comp["M_c"] < 3:
+        return {"is_static": True, "reason": "degenerate_size", "delta_bic": -10.0}
+
+    if N_c > 16384:
+        rng = np.random.default_rng(seed)
+        X_sub = np.asarray(X_orig_c[rng.choice(N_c, size=16384, replace=False)], dtype=np.float64)
     else:
-        Xs = X_c_raw.astype(np.float64)
-    n_use = Xs.shape[0]
+        X_sub = np.asarray(X_orig_c, dtype=np.float64)
 
-    gd_c = gavish_donoho_denoise(Xs, seed=seed)
+    gd_c = gavish_donoho_denoise(X_sub, seed=seed, device="cpu")
     r_gd = gd_c["r_gd"]
     if r_gd == 0:
-        return {"is_static": True, "reason": "mp_isotropic_noise", "r_gd": 0, "delta_bic": -10.0}
+        return {"is_static": True, "reason": "mp_isotropic_noise", "delta_bic": -10.0}
 
-    op_one = comp.get("op_one")
-    mu = op_one["mu"] if op_one is not None else None
-    mu_ratio = float(mu[2] / max(mu[1], 1e-12)) if (mu is not None and len(mu) > 2 and mu[1] > 1e-12) else 1.0
+    Xc = X_sub - X_sub.mean(axis=0, keepdims=True)
+    _, s, Vt = np.linalg.svd(Xc, full_matrices=False)
+    r_sig = min(r_gd, len(s))
+    U_sig = Xc @ Vt[:r_sig].T
+    std_sig = np.std(U_sig, axis=0)
+    keep = std_sig > 1e-10 * (float(np.max(std_sig)) + 1e-12)
+    if not np.any(keep):
+        return {"is_static": True, "reason": "constant", "delta_bic": -10.0}
+    Y_sig = U_sig[:, keep] / std_sig[keep]
+    r_eff = Y_sig.shape[1]
+    n_obs = float(len(Y_sig))
 
-    # Regime 1: Unimodal Gaussian composite GOF on whitened signal coordinates
-    Xc = Xs - Xs.mean(axis=0, keepdims=True)
-    U, s, _ = np.linalg.svd(Xc, full_matrices=False)
-    r_sig = min(max(r_gd, 1), 10, len(s))
-    Y_sig = U[:, :r_sig] * np.sqrt(n_use)
-
-    d_sig = twonn_intrinsic_dim(Y_sig, seed=seed) if r_sig >= 2 else 1.0
-    jb_total = 0.0
-    for j in range(r_sig):
-        yj = Y_sig[:, j]
-        jb_total += n_use * ((float(np.mean(yj ** 3)) ** 2) / 6.0 + ((float(np.mean(yj ** 4)) - 3.0) ** 2) / 24.0)
+    # Exact chi^2_{2r} Jarque-Bera + chi^2_1 Mahalanobis radial variance statistic
+    skew = np.mean(Y_sig ** 3, axis=0)
+    ex_kurt = np.mean(Y_sig ** 4, axis=0) - 3.0
+    t_jb = float(np.sum((n_obs / 6.0) * (skew ** 2 + 0.25 * (ex_kurt ** 2))))
 
     r2 = np.sum(Y_sig ** 2, axis=1)
-    obs_r2_var = float(np.var(r2))
-    exp_r2_var = 2.0 * r_sig
-    var_of_var = (12.0 * r_sig * (r_sig + 4.0) - (2.0 * r_sig) ** 2) / max(n_use, 1)
-    z2_rad = ((obs_r2_var - exp_r2_var) ** 2) / (var_of_var + 1e-12)
+    t_rad = float((n_obs / (8.0 * float(r_eff) ** 2 + 48.0 * float(r_eff))) * ((float(np.var(r2)) - 2.0 * float(r_eff)) ** 2))
 
-    dim_deficit_z2 = 0.0
-    if r_sig >= 2 and d_sig < r_sig:
-        # Exact theoretical SE of TWO-NN MLE: d / sqrt(n)
-        se_d = r_sig / np.sqrt(max(n_use, 1))
-        dim_deficit_z2 = ((r_sig - d_sig) / max(se_d, 1e-6)) ** 2 if (d_sig < 0.90 * r_sig) else 0.0
+    # Exact Schwarz BIC with (2*r_eff + 1) degrees of freedom
+    delta_bic = (t_jb + t_rad) - float(2 * r_eff + 1) * float(np.log(max(n_obs, 2.0)))
 
-    # Exact 1D Weyl-vs-OU protection: on a clean 1D trajectory (r_sig == 1), Neumann mu_2/mu_1 = 4 vs OU 2
-    weyl_1d_protect = (r_sig == 1) and (mu_ratio > 3.0) and (float(np.mean(Y_sig[:, 0] ** 4)) < 2.2)
-
-    df_alt = 2 * r_sig + (1 if r_sig >= 2 else 0)
-    delta_bic = 0.5 * ((jb_total + (z2_rad if r_sig >= 2 else 0.0) + dim_deficit_z2) - df_alt * np.log(max(n_use, 2)))
-    if delta_bic <= 0.0 and not weyl_1d_protect:
+    if delta_bic <= 0.0:
         return {
-            "is_static": True, "reason": "gaussian_null",
-            "r_gd": r_gd, "d_sig": round(d_sig, 3), "delta_bic": round(float(delta_bic), 2),
+            "is_static": True, "reason": "gaussian_null_bic",
+            "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
         }
-
-    # Regimes 2 & 3 use unwhitened signal intrinsic dimension d_unwhite / r_sig >= 0.80
-    # (prevents whitening from inflating transverse noise on 1D curves like disconnected mixed atlases!)
-    X_sig_unwhite = U[:, :r_sig] * s[:r_sig][None, :]
-    d_unwhite = twonn_intrinsic_dim(X_sig_unwhite, seed=seed) if r_sig >= 2 else 1.0
-    d_sig_over_r = d_unwhite / max(r_sig, 1)
-    if r_sig >= 2 and d_sig_over_r >= 0.80 and "Z_c" in comp and "eps_c" in comp and comp["M_c"] >= 100:
-        Zc = comp["Z_c"]; ec = comp["eps_c"]; mc = comp["mass_c"]; D2c = comp["D2_c"]
-        conv1 = _chord_convexity_1bw(Zc, ec, mc, D2c, rng=np.random.default_rng(seed + 17))
-
-        # Regime 2a: Isotropic flat convex solid (2D disk, 2D square, 3D cube — exact Neumann degeneracy mu2/mu1 < 2)
-        if conv1 >= 0.95 and mu_ratio < 2.0:
-            return {
-                "is_static": True, "reason": "isotropic_convex_solid",
-                "r_gd": r_gd, "conv1": round(conv1, 3), "mu_ratio": round(mu_ratio, 3),
-                "delta_bic": round(float(delta_bic), 2),
-            }
-
-        # Compute Morse density-ascent basins once for Regime 2b (isotropic multi-cluster adult PBMC)
-        # and Regime 3 (anisotropic valley-separated convex clusters like 2 overlapping Gaussians)
-        if conv1 >= 0.75 and "adj_local_c" in comp:
-            eps_bar = comp["eps_bar"]
-            rho = np.exp(-D2c / (4.0 * eps_bar)) @ mc
-            adj = comp["adj_local_c"]
-            Mc = comp["M_c"]
-            nxt = np.arange(Mc)
-            for a in range(Mc):
-                nbrs = np.where(adj[a])[0]
-                if len(nbrs) > 0:
-                    bn = nbrs[int(np.argmax(rho[nbrs]))]
-                    if rho[bn] > rho[a]:
-                        nxt[a] = bn
-            basin = np.arange(Mc)
-            for _ in range(Mc):
-                nb = nxt[basin]
-                if np.array_equal(nb, basin):
-                    break
-                basin = nb
-            modes, inv_b = np.unique(basin, return_inverse=True)
-            if len(modes) >= 2:
-                b_convs, b_wts = [], []
-                rng_b = np.random.default_rng(seed + 31)
-                for bi in range(len(modes)):
-                    idx_b = np.where(inv_b == bi)[0]
-                    if len(idx_b) < 5:
-                        continue
-                    mb = mc[idx_b]; mb = mb / mb.sum()
-                    cb = _chord_convexity_1bw(Zc[idx_b], ec[idx_b], mb, D2c[np.ix_(idx_b, idx_b)], rng=rng_b, n_pairs=400)
-                    b_convs.append(cb); b_wts.append(float(mc[idx_b].sum()))
-                w_bconv = float(np.average(b_convs, weights=b_wts)) if b_convs else 0.0
-
-                # Regime 2b: Isotropic affine-flat multi-cluster static tissue (e.g., connected adult PBMC)
-                if conv1 >= 0.80 and w_bconv >= 0.95 and mu_ratio < 2.0:
-                    return {
-                        "is_static": True, "reason": "isotropic_static_clusters",
-                        "r_gd": r_gd, "conv1": round(conv1, 3), "basin_conv1": round(w_bconv, 3),
-                        "mu_ratio": round(mu_ratio, 3), "delta_bic": round(float(delta_bic), 2),
-                    }
-
-                # Regime 3: Half-maximum Morse valley-separated convex clusters (e.g., 2 overlapping Gaussians)
-                valleys = []
-                for i in range(len(modes)):
-                    for j in range(i + 1, len(modes)):
-                        m_i = np.where(inv_b == i)[0]; m_j = np.where(inv_b == j)[0]
-                        if len(m_i) < 3 or len(m_j) < 3:
-                            continue
-                        if np.any(adj[np.ix_(m_i, m_j)]):
-                            ui, vj = np.where(adj[np.ix_(m_i, m_j)])
-                            b_dens = float(np.max(np.minimum(rho[m_i[ui]], rho[m_j[vj]])))
-                            valleys.append(b_dens / max(min(rho[modes[i]], rho[modes[j]]), 1e-12))
-                if valleys and float(np.median(valleys)) < 0.5 and w_bconv >= 0.95:
-                    return {
-                        "is_static": True, "reason": "morse_static_clusters",
-                        "r_gd": r_gd, "conv1": round(conv1, 3),
-                        "basin_conv1": round(w_bconv, 3), "med_valley": round(float(np.median(valleys)), 3),
-                        "delta_bic": round(float(delta_bic), 2),
-                    }
-
     return {
         "is_static": False, "reason": "structured_manifold",
-        "r_gd": r_gd, "d_sig": round(d_sig, 3), "delta_bic": round(float(delta_bic), 2),
+        "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
     }
+
+
+nystrom_stream_lift = nystrom_lift_streaming

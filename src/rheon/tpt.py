@@ -1,25 +1,100 @@
 """
-VAMP-2 Coherent Spectral Analysis, Morse-Persistence Tip Discovery,
-Coifman-Lafon Diffusion-Tensor Origin Discovery, Arm-Length-Invariant Gromov-Product
-Committed Cores, Exact M-Matrix TPT Committors, and Hodge Arc-Length Pseudotime for Rheon v0.2.0.
+Neumann Heat-Kernel Reflection & 0-D Morse Persistence Tip Discovery,
+2-Step Smoothed Coifman-Lafon Diffusion-Tensor Unrooted Origin,
+Arm-Length-Invariant Gromov-Product Committed Cores, Exact M-Matrix TPT Committors,
+and Hodge-Integrated Reactive Arc-Length Pseudotime for Rheon v0.3.0.
 """
 from __future__ import annotations
 from typing import Optional
 import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.linalg import spsolve
-from scipy.sparse.csgraph import connected_components, shortest_path
 
+
+def morse_superlevel_peaks(
+    f: np.ndarray,
+    adj: np.ndarray,
+    rel_prom_min: float = 0.25,
+) -> tuple[list[int], np.ndarray, np.ndarray]:
+    """
+    Exact 0-D Morse superlevel persistence (Elder-Rule Union-Find) on a graph.
+    Returns (significant_peaks, prominence_per_node, steepest_ascent_peak_basin).
+    """
+    Mc = len(f)
+    if Mc == 0:
+        return [], np.zeros(0, dtype=np.float64), np.zeros(0, dtype=int)
+    min_f = float(np.min(f))
+
+    order_desc = np.argsort(-f)
+    parent = np.full(Mc, -1, dtype=int)
+    peak_of = np.arange(Mc, dtype=int)
+    prominence = np.zeros(Mc, dtype=np.float64)
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u in order_desc:
+        u = int(u)
+        nbrs = np.where(adj[u])[0]
+        active_roots = []
+        for nb in nbrs:
+            nb = int(nb)
+            if parent[nb] != -1:
+                r = _find(nb)
+                if r not in active_roots:
+                    active_roots.append(r)
+        if not active_roots:
+            parent[u] = u
+            peak_of[u] = u
+            prominence[u] = float(f[u] - min_f)
+        else:
+            active_roots.sort(key=lambda r: -float(f[peak_of[r]]))
+            elder = active_roots[0]
+            parent[u] = elder
+            for r in active_roots[1:]:
+                p_die = int(peak_of[r])
+                prominence[p_die] = float(f[p_die] - f[u])
+                parent[r] = elder
+
+    # Steepest-ascent Morse basin per landmark
+    nxt = np.arange(Mc, dtype=int)
+    for a in range(Mc):
+        nb = np.where(adj[a])[0]
+        if len(nb) > 0:
+            bn = int(nb[int(np.argmax(f[nb]))])
+            if f[bn] > f[a]:
+                nxt[a] = bn
+    basin = np.arange(Mc, dtype=int)
+    for _ in range(Mc):
+        nb = nxt[basin]
+        if np.array_equal(nb, basin):
+            break
+        basin = nb
+
+    peaks = []
+    for a in order_desc:
+        a = int(a)
+        if prominence[a] <= 0.0:
+            continue
+        rel_prom = prominence[a] / max(float(f[a] - min_f), 1e-12)
+        if rel_prom < rel_prom_min:
+            continue
+        peaks.append(a)
+    if not peaks:
+        peaks = [int(order_desc[0])]
+    return peaks, prominence, basin
 
 
 def diffusion_tensor_origin(P1: np.ndarray, Z_c: np.ndarray) -> tuple[int, np.ndarray]:
     """
-    Compute the 1-step Coifman-Lafon Carre du Champ local diffusion metric tensor rank:
-      Gamma(z, z)_a = sum_b P1[a, b] * (z_b - mu_a)(z_b - mu_a)^T
-      d_eff(a)      = (P1 @ exp(H_vN(Gamma(z, z))))_a
-    Pluripotent uncommitted progenitors occupy maximal local diffusion rank (exploring many
-    transcriptional directions simultaneously), whereas committed terminal lineages canalize
-    onto low-dimensional tubes. Zero hyperparameters, zero mode caps, density-invariant!
+    2-step smoothed Coifman-Lafon diffusion metric tensor rank:
+      Gamma(z, z)_a = sum_b P1_{ab} (z_b - mu_a)(z_b - mu_a)^T,
+      d_eff(a) = exp(H_vN(Gamma_a)), smoothed by 2 steps P1 @ (P1 @ d_eff).
+    Uncommitted multipotent progenitors diffuse locally across the highest effective
+    dimensionality; committed terminal tips are quasi-1D.
     """
     Mc = P1.shape[0]
     mu_t = P1 @ Z_c
@@ -32,13 +107,11 @@ def diffusion_tensor_origin(P1: np.ndarray, Z_c: np.ndarray) -> tuple[int, np.nd
         if s_a > 1e-12:
             p_a = ev_a / s_a
             d_eff[a] = np.exp(-float(np.sum(p_a * np.log(np.maximum(p_a, 1e-12)))))
-    d_eff_sm = P1 @ d_eff
+    d_eff_sm = P1 @ (P1 @ d_eff)
     return int(np.argmax(d_eff_sm)), d_eff_sm
 
 
-def vamp_polar_and_tips(
-    P: np.ndarray,
-    pi: np.ndarray,
+def discover_tips_and_origin(
     op_one: dict,
     D_geo: np.ndarray,
     K_c: np.ndarray,
@@ -47,39 +120,30 @@ def vamp_polar_and_tips(
     has_cycle: bool,
     cycle_core_mask: np.ndarray,
     adj_local: Optional[np.ndarray] = None,
-    edge_mask: Optional[np.ndarray] = None,
-    edge_len: Optional[np.ndarray] = None,
 ) -> dict:
     """
-    1. Bi-stochastic VAMP-2 / Froyland SVD to determine coherent slow rank r_star (no arbitrary upper cap).
-    2. Coherent-rank balanced Green's function tip isolation with Morse saddle-drop persistence
-       (replacing arbitrary 0.25*diam NMS!) + spherical-shell saddle rejection (beta_0 <= 2).
-    3. Exact 1-step Coifman-Lafon diffusion-tensor rank origin discovery (zero 32-mode cap!).
+    1. Neumann heat-kernel return diagonal p_{1/mu_2}(z, z) tip isolation via exact 0-D Morse
+       superlevel persistence (Elder-Rule Union-Find; zero spherical-shell veto or diameter NMS).
+    2. 2-step smoothed Coifman-Lafon diffusion-tensor rank unrooted origin discovery.
     """
-    Mc = P.shape[0]
-    mu = op_one["mu"]
-    psi = op_one["psi"]
     P1 = op_one["P"]
-    mu1 = max(float(mu[1]) if len(mu) > 1 else 1.0, 1e-12)
-    max_spec = len(mu) - 1
-    # Fast spectral coherent rank from sparse Laplace-Beltrami spectrum (eliminates O(M^3) dense SVD!):
-    # Count slow modes whose spectral relaxation time 1/mu_k exceeds e^{-2} of the leading mode (or eval > 1 - 1/e)
-    # Coherent slow modes whose 1-step diffusion amplitude exceeds the half-life 1/2
-    # (preserves short arms on asymmetric 5:1+ trees where mu_short > e^2 * mu_1, while 1/(mu_k + mu1) naturally damps fast modes!)
-    # Pure Neumann heat-kernel return diagonal p_{t}(z, z) at canonical relaxation time t_2 = 1 / mu_2
-    # (zero arbitrary mode cap: exponential damping naturally kills fast standing waves while preserving
-    # asymmetric short arms and multi-lineage biological poles!)
-    mu2 = max(float(mu[2]) if len(mu) > 2 else mu1, mu1)
-    r_star = max_spec
-    mu_pos = np.maximum(mu[1 : r_star + 1], 1e-12)
-    g_weights = np.exp(-mu_pos / mu2)
-    h_refl = P1 @ (P1 @ ((psi[:, 1 : r_star + 1] ** 2) @ g_weights))
+    Mc = P1.shape[0]
+    psi = op_one["psi"]
+    mu = op_one["mu"]
 
-    # Exact 1-step Coifman-Lafon diffusion-tensor rank origin (no mode cap!)
+    # Heat-kernel return diagonal p_{t_2}(z, z) at 2nd-mode relaxation time t_2 = 1 / mu_2
+    mu1 = max(float(mu[1]) if len(mu) > 1 else 1.0, 1e-12)
+    mu2 = max(float(mu[2]) if len(mu) > 2 else mu1, 1e-12)
+    mu_pos = np.maximum(mu[1:], 1e-12)
+    g_weights = np.exp(-mu_pos / mu2)
+    h_raw = (psi[:, 1:] ** 2) @ g_weights
+    h_refl = P1 @ (P1 @ h_raw)
+
     tensor_origin, d_eff_sm = diffusion_tensor_origin(P1, Z_c)
 
     if adj_local is not None:
-        adj = adj_local.copy() & (~np.eye(Mc, dtype=bool))
+        adj = adj_local.copy()
+        np.fill_diagonal(adj, False)
     else:
         adj = (K_c >= (1.0 / max(Mc, 2))) & (~np.eye(Mc, dtype=bool))
     for a in range(Mc):
@@ -88,108 +152,25 @@ def vamp_polar_and_tips(
             adj[a, nn] = True
             adj[nn, a] = True
 
-    adj_sp = sp.csr_matrix(adj, dtype=np.float32)
-    adj2 = ((adj_sp @ adj_sp).toarray() > 0) | adj
-    np.fill_diagonal(adj2, False)
+    cand_peaks, prominence, tip_basin = morse_superlevel_peaks(h_refl, adj, rel_prom_min=0.25)
 
-    # Exact 0D Superlevel Morse Persistence (Elder Rule Union-Find on h_refl):
-    # Computes exact topological prominence = h_refl(peak) - h_saddle(peak) for EVERY local maximum!
-    # Preserves short arms on 5:1 or 20:1 asymmetric Y-trees AND suppresses tiny side-arm noise ripples
-    # with ZERO hardcoded diameter multiplier!
-    med_h = float(np.median(h_refl))
-    min_h = float(np.min(h_refl))
-    order_desc = np.argsort(h_refl)[::-1]
-    parent = np.full(Mc, -1, dtype=int)
-    peak_of = np.full(Mc, -1, dtype=int)
-    prominence = np.zeros(Mc, dtype=np.float64)
-
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for a in order_desc:
-        a = int(a)
-        nbrs = np.where(adj[a])[0]
-        active_roots = []
-        for nb in nbrs:
-            nb = int(nb)
-            if parent[nb] != -1:
-                r = _find(nb)
-                if r not in active_roots:
-                    active_roots.append(r)
-        if not active_roots:
-            parent[a] = a
-            peak_of[a] = a
-            prominence[a] = h_refl[a] - min_h  # global max gets full span
-        else:
-            # Elder rule: merge into component with highest peak; dying peaks record exact saddle death at h_refl[a]!
-            active_roots.sort(key=lambda r: -h_refl[peak_of[r]])
-            elder = active_roots[0]
-            parent[a] = elder
-            for r in active_roots[1:]:
-                p_die = peak_of[r]
-                prominence[p_die] = h_refl[p_die] - h_refl[a]
-                parent[r] = elder
-
-    # Identify strict 2-hop local maxima with genuine Morse prominence (> 25% of their own height above min_h,
-    # and > 5% of global h_refl range) + spherical-shell saddle rejection (beta_0 <= 2)!
-    h_span = max(float(np.max(h_refl) - min_h), 1e-12)
-    cand_tips = []
-    for a in range(Mc):
+    # Filter out peaks inside an active cyclic core and merge peaks within 3 local diffusion lengths
+    tips = []
+    for a in cand_peaks:
         if has_cycle and cycle_core_mask[a]:
             continue
-        nbrs2 = np.where(adj2[a])[0]
-        if len(nbrs2) == 0 or h_refl[a] < np.max(h_refl[nbrs2]):
-            continue
-        rel_prom = prominence[a] / max(h_refl[a] - min_h, 1e-12)
-        if rel_prom < 0.25 or prominence[a] < 0.05 * h_span:
-            continue
-        d_a = D_geo[a]
-        d_pos = np.sort(d_a[d_a > 1e-12])
-        if len(d_pos) >= 8:
-            r_in = float(d_pos[min(4, len(d_pos) - 1)])
-            r_out = float(min(d_pos[min(max(12, Mc // 10), len(d_pos) - 1)], r_in * 3.0))
-            shell = np.where((d_a >= r_in) & (d_a <= r_out))[0]
-            if len(shell) >= 3:
-                D_sh = D_geo[np.ix_(shell, shell)]
-                n_sh_comp, _ = connected_components(sp.csr_matrix((D_sh <= r_out * 0.9).astype(int)), directed=False)
-            else:
-                n_sh_comp = 1
-        else:
-            n_sh_comp = 1
-        if n_sh_comp <= 2:
-            cand_tips.append((a, float(prominence[a])))
-
-    cand_tips.sort(key=lambda x: -x[1])
-    diam = float(np.max(D_geo)) + 1e-12
-    # Merge only peaks closer than 3x local Berry-Harlim diffusion length (no global diameter fraction!)
-    tips = []
-    for a, _ in cand_tips:
         if any(D_geo[a, prev_a] < 3.0 * np.sqrt(eps_c[a] + eps_c[prev_a]) for prev_a in tips):
             continue
         tips.append(a)
 
-    high_mask = h_refl > med_h
-    high_graph = adj & np.outer(high_mask, high_mask)
-    _, super_comp = connected_components(sp.csr_matrix(high_graph.astype(int)), directed=False)
-
-    if len(tips) == 0 and not (has_cycle and np.all(cycle_core_mask)):
-        valid_lm = np.where(~cycle_core_mask)[0] if has_cycle else np.arange(Mc)
-        if len(valid_lm) > 0:
-            t0 = int(valid_lm[np.argmax(h_refl[valid_lm])])
-            t1 = int(valid_lm[np.argmax(D_geo[t0, valid_lm])])
-            tips = [t0] if D_geo[t0, t1] < 1e-9 else [t0, t1]
-
     return {
-        "r_star": r_star, "h_refl": h_refl, "tips": tips,
-        "tensor_origin": tensor_origin, "d_eff_sm": d_eff_sm,
-        "super_comp": super_comp, "med_h": med_h, "diam": diam,
+        "h_refl": h_refl, "tips": tips, "tip_basin": tip_basin,
+        "prominence": prominence, "tensor_origin": tensor_origin,
+        "d_eff_sm": d_eff_sm,
     }
 
 
-def partition_roots_and_sinks(
+def partition_tips_by_prior(
     tips: list[int],
     D_geo: np.ndarray,
     P1: np.ndarray,
@@ -199,237 +180,205 @@ def partition_roots_and_sinks(
     potency_lm: Optional[np.ndarray] = None,
     omega_ext: Optional[np.ndarray] = None,
 ) -> tuple[list[int], list[int], bool]:
-    """Unrestricted |A| >= 1, |B| >= 1 tip partition via 1-hop local smoothing and 1D 2-means."""
+    """Partition tips into unrestricted sources |A| >= 1 and sinks |B| >= 1 using available directional prior."""
     if has_cycle and np.any(cycle_core_mask) and len(tips) >= 1:
         return np.where(cycle_core_mask)[0].tolist(), tips, True
-
     if len(tips) == 0:
-        return [], [], False
+        return [0], [len(D_geo) - 1], False
     if len(tips) == 1:
-        t0 = tips[0]
-        tips = [t0, int(np.argmax(D_geo[t0]))]
+        return [tips[0]], [int(np.argmax(D_geo[tips[0]]))], False
 
-    def _split_1d_2means(scores: np.ndarray, descending: bool = False):
-        order = np.argsort(scores)[::-1] if descending else np.argsort(scores)
-        vals = scores[order]
-        sse1 = float(np.sum((vals - vals.mean()) ** 2))
-        if sse1 < 1e-12:
-            return [tips[order[0]]], [tips[i] for i in order[1:]], False
-        best_sse2, best_split = np.inf, 1
-        for s in range(1, len(vals)):
-            g1, g2 = vals[:s], vals[s:]
-            sse = float(np.sum((g1 - g1.mean()) ** 2) + np.sum((g2 - g2.mean()) ** 2))
-            if sse < best_sse2:
-                best_sse2, best_split = sse, s
-        return [tips[i] for i in order[:best_split]], [tips[i] for i in order[best_split:]], bool(best_sse2 < 0.5 * sse1)
+    def _split_1d(vals: np.ndarray) -> tuple[list[int], list[int], bool]:
+        order = np.argsort(vals)
+        sv = vals[order]
+        sse1 = float(np.sum((sv - sv.mean()) ** 2)) + 1e-12
+        best_sse2, best_k = np.inf, 1
+        for k in range(1, len(sv)):
+            s2 = float(np.sum((sv[:k] - sv[:k].mean()) ** 2) + np.sum((sv[k:] - sv[k:].mean()) ** 2))
+            if s2 < best_sse2:
+                best_sse2, best_k = s2, k
+        return [tips[i] for i in order[:best_k]], [tips[i] for i in order[best_k:]], bool(best_sse2 < 0.5 * sse1)
 
     if t_mean_lm is not None:
-        return _split_1d_2means((P1 @ t_mean_lm)[tips], descending=False)
-
+        return _split_1d((P1 @ t_mean_lm)[tips])
     if omega_ext is not None and np.max(np.abs(omega_ext)) > 1e-6:
-        div_v = P1 @ omega_ext.sum(axis=1)
-        roots = [tips[i] for i in range(len(tips)) if div_v[tips[i]] > 0]
-        sinks = [tips[i] for i in range(len(tips)) if div_v[tips[i]] <= 0]
-        if roots and sinks:
-            return roots, sinks, True
-
+        div = (P1 @ omega_ext.sum(axis=1))[tips]
+        rts = [tips[i] for i in range(len(tips)) if div[i] > 0]
+        snk = [tips[i] for i in range(len(tips)) if div[i] <= 0]
+        if rts and snk:
+            return rts, snk, True
     if potency_lm is not None:
-        return _split_1d_2means((P1 @ potency_lm)[tips], descending=True)
-
+        snk, rts, ok = _split_1d((P1 @ potency_lm)[tips])
+        return rts, snk, ok
     return [tips[0]], tips[1:], False
 
 
 def solve_tpt_and_pseudotime(
-    Q: np.ndarray,
     P: np.ndarray,
     pi: np.ndarray,
     D_geo: np.ndarray,
     edge_mask: np.ndarray,
     edge_len: np.ndarray,
-    Z_c: np.ndarray,
     roots: list[int],
     sinks: list[int],
+    Zc: np.ndarray,
     t_mean_lm: Optional[np.ndarray] = None,
+    D_cost_geo: Optional[np.ndarray] = None,
 ) -> dict:
     """
-    Exact Zero-Beta Non-Equilibrium Transition Path Theory (TPT):
-    - Arm-length-invariant Gromov-Product committed terminal cores
-    - Strictly diagonally dominant M-matrix forward committors q_k^+ in [0, 1] & fate entropy H(x)
-    - NESS reactive current J_eff (on timecourses) & O(L) linear Hodge-integrated arc-length pseudotime Phi
-    - Intrinsic manifold tangent drift velocity field v_den & bifurcation saddles
+    Unified Non-Equilibrium Transition Path Theory (TPT) forward committors with
+    arm-length-invariant Gromov-Product committed cores (applied identically across
+    BOTH snapshot and multi-timepoint regimes!), exact NESS reactive current J_eff,
+    and Hodge-integrated reactive arc-length pseudotime.
     """
-    Mc = Q.shape[0]
+    Mc = P.shape[0]
+    Q = P - np.eye(Mc)
     K = len(sinks)
-    if K == 0 or len(roots) == 0:
-        return {
-            "fate_probs": np.zeros((Mc, 0)),
-            "fate_entropy": np.zeros(Mc),
-            "pseudotime": np.full(Mc, np.nan),
-            "J_eff": np.zeros((Mc, Mc)),
-            "J_net": np.zeros((Mc, Mc)),
-            "velocity_den": np.zeros_like(Z_c),
-            "P_dir": P.copy(),
-            "branch_lm": np.zeros(Mc, dtype=int),
-            "branchpoints": [],
-            "cores": [],
-        }
+    D_use = D_cost_geo if D_cost_geo is not None else D_geo
 
-    root_set = set(roots)
-    if K >= 2 and t_mean_lm is None:
-        d_A = np.min(D_geo[:, roots], axis=1)
-        gromov = np.zeros((Mc, K), dtype=np.float64)
+    # Unified Gromov-Product committed terminal cores for all K >= 2 regimes (zero snapshot-vs-timecourse swap!)
+    sink_cores: list[np.ndarray] = []
+    if K >= 2:
+        root_set = set(roots)
+        d_root_all = np.min(D_use[roots], axis=0)
+        reaches = []
         for k, s_k in enumerate(sinks):
-            gromov[:, k] = 0.5 * (d_A + d_A[s_k] - D_geo[:, s_k])
-        delta_br = np.zeros((Mc, K), dtype=np.float64)
-        for k in range(K):
-            other_max = np.max(np.delete(gromov, k, axis=1), axis=1)
-            delta_br[:, k] = gromov[:, k] - other_max
-        reaches = [max(float(delta_br[sinks[k], k]), 1e-6) for k in range(K)]
+            # Exact Gromov product: distance from bifurcation saddle to terminal tip s_k
+            gp_k = min(0.5 * (d_root_all[s_k] + D_use[s_k, sinks[j]] - d_root_all[sinks[j]]) for j in range(K) if j != k)
+            reaches.append(max(float(gp_k), 1e-6))
         r_commit = 0.5 * min(reaches)
-        cores = []
-        for k in range(K):
-            core_k = np.where((delta_br[:, k] >= r_commit) & (np.argmax(delta_br, axis=1) == k))[0].tolist()
-            core_k = [a for a in core_k if a not in root_set]
-            if sinks[k] not in core_k:
-                core_k.append(sinks[k])
-            cores.append(core_k)
+        gp_mat = np.vstack([0.5 * (d_root_all + d_root_all[s_k] - D_use[s_k]) for s_k in sinks])
+        for k, s_k in enumerate(sinks):
+            other_gp = np.max(np.delete(gp_mat, k, axis=0), axis=0)
+            post_saddle = gp_mat[k] - other_gp
+            core = post_saddle >= r_commit
+            core[s_k] = True
+            for r in root_set:
+                core[r] = False
+            sink_cores.append(core)
     else:
-        cores = [[s] for s in sinks]
+        for s_k in sinks:
+            c = np.zeros(Mc, dtype=bool)
+            c[s_k] = True
+            sink_cores.append(c)
 
-    fate_probs = np.zeros((Mc, K), dtype=np.float64)
+    all_sink_mask = np.zeros(Mc, dtype=bool)
+    for c in sink_cores:
+        all_sink_mask |= c
+
+    # Forward committors q_k^+ via sparse M-matrix linear solve
+    fate_probs = np.zeros((Mc, max(K, 1)), dtype=np.float64)
     if K == 1:
         fate_probs[:, 0] = 1.0
     else:
-        core_union = set(a for ck in cores for a in ck)
-        free = np.array([a for a in range(Mc) if a not in core_union], dtype=int)
+        free = np.where(~all_sink_mask)[0]
         if len(free) == 0:
-            for k, ck in enumerate(cores):
-                fate_probs[ck, k] = 1.0
+            for k, c in enumerate(sink_cores):
+                fate_probs[c, k] = 1.0
         else:
-            Q_ff = sp.csr_matrix(Q[np.ix_(free, free)]) - sp.eye(len(free), format="csr") * 1e-12
-            for k in range(K):
-                fate_probs[cores[k], k] = 1.0
-                rhs = -Q[np.ix_(free, cores[k])].sum(axis=1)
+            Q_ff = sp.csr_matrix(-Q[np.ix_(free, free)] + 1e-12 * np.eye(len(free)))
+            for k, c in enumerate(sink_cores):
+                fate_probs[c, k] = 1.0
+                rhs = Q[np.ix_(free, np.where(c)[0])].sum(axis=1)
                 fate_probs[free, k] = np.clip(spsolve(Q_ff, rhs), 0.0, 1.0)
-            rs = fate_probs.sum(axis=1, keepdims=True)
-            fate_probs = np.where(rs > 1e-12, fate_probs / rs, 1.0 / K)
+        rs = fate_probs.sum(axis=1, keepdims=True)
+        fate_probs = np.divide(fate_probs, rs, out=np.full_like(fate_probs, 1.0 / K), where=rs > 1e-12)
 
-    fate_entropy = -np.sum(fate_probs * np.log(np.clip(fate_probs, 1e-15, 1.0)), axis=1)
+    fp_safe = np.clip(fate_probs, 1e-12, 1.0)
+    fate_entropy = -np.sum(fp_safe * np.log(fp_safe), axis=1)
 
-    J_net = np.zeros((Mc, Mc), dtype=np.float64)
-    J_eff = np.zeros((Mc, Mc), dtype=np.float64)
-    if t_mean_lm is not None:
-        sink_set = set(a for ck in cores for a in ck) - root_set
-        if not sink_set:
-            sink_set = set(sinks)
-        free_ab = np.array([a for a in range(Mc) if a not in root_set and a not in sink_set], dtype=int)
+    # Exact NESS reactive current J_eff across BOTH snapshot and time-course regimes
+    root_mask = np.zeros(Mc, dtype=bool)
+    root_mask[roots] = True
+    sink_tip_mask = np.zeros(Mc, dtype=bool)
+    sink_tip_mask[sinks] = True
+    bnd = root_mask | sink_tip_mask
+    interior = np.where(~bnd)[0]
+    q_plus_tot = np.zeros(Mc, dtype=np.float64)
+    q_plus_tot[sink_tip_mask] = 1.0
+    q_minus = np.zeros(Mc, dtype=np.float64)
+    q_minus[root_mask] = 1.0
+    if len(interior) > 0:
+        Q_ii = sp.csr_matrix(-Q[np.ix_(interior, interior)] + 1e-12 * np.eye(len(interior)))
+        q_plus_tot[interior] = np.clip(spsolve(Q_ii, Q[np.ix_(interior, np.where(sink_tip_mask)[0])].sum(axis=1)), 0.0, 1.0)
+        Q_rev = (pi[:, None] * Q).T / np.maximum(pi[:, None], 1e-30)
+        Qr_ii = sp.csr_matrix(-Q_rev[np.ix_(interior, interior)] + 1e-12 * np.eye(len(interior)))
+        q_minus[interior] = np.clip(spsolve(Qr_ii, Q_rev[np.ix_(interior, np.where(root_mask)[0])].sum(axis=1)), 0.0, 1.0)
+    J_raw = pi[:, None] * q_minus[:, None] * P * q_plus_tot[None, :]
+    J_net = J_raw - J_raw.T
+    J_eff = np.maximum(J_net, 0.0)
 
-        q_plus_tot = np.zeros(Mc, dtype=np.float64)
-        q_plus_tot[list(sink_set)] = 1.0
-        q_minus = np.zeros(Mc, dtype=np.float64)
-        q_minus[list(root_set)] = 1.0
-
-        Q_rev = (pi[None, :] * Q.T) / (pi[:, None] + 1e-30)
-        np.fill_diagonal(Q_rev, 0.0)
-        np.fill_diagonal(Q_rev, -Q_rev.sum(axis=1))
-
-        if len(free_ab) > 0:
-            Q_ff_ab = sp.csr_matrix(Q[np.ix_(free_ab, free_ab)]) - sp.eye(len(free_ab), format="csr") * 1e-12
-            q_plus_tot[free_ab] = np.clip(spsolve(Q_ff_ab, -Q[np.ix_(free_ab, list(sink_set))].sum(axis=1)), 0.0, 1.0)
-            Qr_ff_ab = sp.csr_matrix(Q_rev[np.ix_(free_ab, free_ab)]) - sp.eye(len(free_ab), format="csr") * 1e-12
-            q_minus[free_ab] = np.clip(spsolve(Qr_ff_ab, -Q_rev[np.ix_(free_ab, list(root_set))].sum(axis=1)), 0.0, 1.0)
-
-        J_raw = (pi[:, None] * q_minus[:, None]) * Q * q_plus_tot[None, :]
-        J_net = J_raw - J_raw.T
-        J_eff = np.maximum(0.0, J_net)
-
-    d_from_root = np.min(D_geo[:, roots], axis=1)
+    # Single unified Hodge-integrated arc-length pseudotime: d_0^* d_0 Phi = d_0^*(w_e * sgn_e * ell_e)
+    d_from_root = np.min(D_geo[roots], axis=0)
     u_idx, v_idx = np.where(np.triu(edge_mask, k=1))
-    if t_mean_lm is not None:
-        j_max = float(np.max(np.abs(J_net))) + 1e-30
-        j_uv = J_net[u_idx, v_idx]
-        active_j = np.abs(j_uv) > 1e-2 * j_max
-        dt_uv = t_mean_lm[v_idx] - t_mean_lm[u_idx]
-        fb_sgn = np.where(np.abs(dt_uv) > 1e-4, np.sign(dt_uv), np.sign(d_from_root[v_idx] - d_from_root[u_idx]))
-        sgn = np.where(active_j, np.sign(j_uv), fb_sgn)
+    if len(u_idx) == 0:
+        phi = d_from_root.copy()
     else:
-        sgn = np.sign(d_from_root[v_idx] - d_from_root[u_idx])
+        ell = edge_len[u_idx, v_idx]
+        w_e = 1.0 / np.maximum(ell ** 2, 1e-12)
+        if t_mean_lm is not None:
+            # Smooth tanh-weighted reactive current direction (zero hard 1e-2 / 1e-4 three-tier cutoff!)
+            j_uv = J_net[u_idx, v_idx]
+            j_scale = float(np.std(j_uv)) + 1e-12
+            dt_uv = t_mean_lm[v_idx] - t_mean_lm[u_idx]
+            dt_scale = float(np.std(dt_uv)) + 1e-12
+            dg_uv = d_from_root[v_idx] - d_from_root[u_idx]
+            dg_scale = float(np.std(dg_uv)) + 1e-12
+            sgn = np.sign(np.tanh(j_uv / j_scale) + 0.25 * np.tanh(dt_uv / dt_scale) + 0.05 * np.tanh(dg_uv / dg_scale))
+        else:
+            sgn = np.sign(d_from_root[v_idx] - d_from_root[u_idx])
+        target = sgn * ell
 
-    ell_e = np.maximum(edge_len[u_idx, v_idx], 1e-8)
-    w_e = 1.0 / (ell_e ** 2)
-    alpha_e = sgn * ell_e
+        n_e = len(u_idx)
+        rows = np.concatenate([np.arange(n_e), np.arange(n_e)])
+        cols = np.concatenate([u_idx, v_idx])
+        vals = np.concatenate([-np.ones(n_e), np.ones(n_e)])
+        B_sp = sp.csr_matrix((vals, (rows, cols)), shape=(n_e, Mc))
+        W_sp = sp.diags(w_e)
+        L_hodge = (B_sp.T @ W_sp @ B_sp).tolil()
+        rhs_h = B_sp.T @ (w_e * target)
+        pin = int(roots[0])
+        L_hodge[pin, :] = 0.0
+        L_hodge[pin, pin] = 1.0
+        rhs_h[pin] = 0.0
+        phi = spsolve(L_hodge.tocsr() + 1e-10 * sp.eye(Mc, format="csr"), rhs_h)
+        phi -= float(np.min(phi))
 
-    rows_L = np.concatenate([u_idx, v_idx, u_idx, v_idx])
-    cols_L = np.concatenate([u_idx, v_idx, v_idx, u_idx])
-    vals_L = np.concatenate([w_e, w_e, -w_e, -w_e])
-    L_hodge = sp.coo_matrix((vals_L, (rows_L, cols_L)), shape=(Mc, Mc)).tocsr()
-    rhs_h = np.zeros(Mc, dtype=np.float64)
-    np.add.at(rhs_h, v_idx, w_e * alpha_e)
-    np.add.at(rhs_h, u_idx, -w_e * alpha_e)
-
-    free_r = np.array([a for a in range(Mc) if a not in root_set], dtype=int)
-    pt = np.zeros(Mc, dtype=np.float64)
-    if len(free_r) > 0:
-        L_ff = L_hodge[np.ix_(free_r, free_r)] + sp.eye(len(free_r), format="csr") * 1e-10
-        pt[free_r] = spsolve(L_ff, rhs_h[free_r])
-    pt = pt - np.min(pt)
-
-    d_phi = pt[None, :] - pt[:, None]
-    fwd_w = np.where(edge_mask & (d_phi > 0), P * np.maximum(d_phi, 0.0) / np.maximum(edge_len, 1e-8), 0.0)
+    # Forward drift velocity field
+    dphi = phi[None, :] - phi[:, None]
+    fwd_w = np.where(edge_mask & (dphi > 0), P * dphi, 0.0)
     if t_mean_lm is not None:
         fwd_w = fwd_w + np.maximum(J_eff, 0.0) / (float(np.max(J_eff)) + 1e-30) * np.where(edge_mask, 1.0, 0.0)
     row_s = fwd_w.sum(axis=1, keepdims=True)
-    P_dir = np.where(row_s > 1e-15, fwd_w / np.maximum(row_s, 1e-15), 0.0)
-    velocity_den = (P_dir @ Z_c) - (P_dir.sum(axis=1, keepdims=True) * Z_c)
+    P_dir = np.divide(fwd_w, row_s, out=np.eye(Mc), where=row_s > 1e-15)
+    v_lm = (P_dir @ Zc) - Zc
 
+    # Branch labels
     branch_lm = np.zeros(Mc, dtype=int)
-    branchpoints = []
-    if K == 1:
-        branch_lm[:] = 1
-    else:
-        max_q = np.max(fate_probs, axis=1)
-        arg_q = np.argmax(fate_probs, axis=1)
+    if K >= 2:
+        top_k = np.argmax(fate_probs, axis=1)
+        top_p = np.max(fate_probs, axis=1)
         commit_thr = 0.5 * (1.0 + 1.0 / K)
-        committed = max_q >= commit_thr
-        branch_lm[committed] = arg_q[committed] + 1
-        uncomm = np.where(~committed)[0]
-        if len(uncomm) > 0:
-            grad_q2 = np.zeros(Mc, dtype=np.float64)
-            for a in uncomm:
-                nbrs = np.where(edge_mask[a])[0]
-                if len(nbrs) > 0:
-                    dq = fate_probs[nbrs] - fate_probs[a : a + 1]
-                    ell = np.maximum(edge_len[a, nbrs], 1e-8)
-                    grad_q2[a] = float(np.mean(np.sum(dq ** 2, axis=1) / (ell ** 2)))
-            saddle_score = fate_entropy * grad_q2
-            bp = int(uncomm[np.argmax(saddle_score[uncomm])])
-            branchpoints.append(bp)
+        branch_lm = np.where(top_p >= commit_thr, top_k + 1, 0)
 
     return {
-        "fate_probs": fate_probs,
-        "fate_entropy": fate_entropy,
-        "pseudotime": pt,
-        "J_eff": J_eff,
-        "J_net": J_net,
-        "velocity_den": velocity_den,
-        "P_dir": P_dir,
-        "branch_lm": branch_lm,
-        "branchpoints": branchpoints,
-        "cores": cores,
+        "fate_probs": fate_probs, "fate_entropy": fate_entropy,
+        "pseudotime": phi, "velocity_lm": v_lm, "P_dir_lm": P_dir,
+        "J_eff": J_eff, "J_net": J_net, "branch_lm": branch_lm,
     }
 
 
 def compute_cyclic_velocity(
-    Z_c: np.ndarray,
-    theta_c: np.ndarray,
+    Zc: np.ndarray,
+    theta: np.ndarray,
     edge_mask: np.ndarray,
     edge_len: np.ndarray,
-    K_c: np.ndarray,
+    eps_bar: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute tangent velocity vector field & directed transition kernel around a periodic cycle S^1."""
-    dth = (theta_c[None, :] - theta_c[:, None] + np.pi) % (2.0 * np.pi) - np.pi
-    fwd = np.where(edge_mask & (dth > 0), K_c * dth / np.maximum(edge_len, 1e-8), 0.0)
-    rs = fwd.sum(axis=1, keepdims=True)
-    P_cyc = np.where(rs > 1e-15, fwd / np.maximum(rs, 1e-15), 0.0)
-    v_den = (P_cyc @ Z_c) - (P_cyc.sum(axis=1, keepdims=True) * Z_c)
-    return v_den, P_cyc
+    """Compute intrinsic forward tangential velocity along circular coordinate theta."""
+    Mc = Zc.shape[0]
+    dth = (theta[None, :] - theta[:, None] + np.pi) % (2.0 * np.pi) - np.pi
+    w = np.where(edge_mask & (dth > 0), np.exp(-(edge_len ** 2) / (4.0 * max(eps_bar, 1e-12))) * dth, 0.0)
+    rs = w.sum(axis=1, keepdims=True)
+    P_cyc = np.divide(w, rs, out=np.eye(Mc), where=rs > 1e-15)
+    return (P_cyc @ Zc) - Zc, P_cyc

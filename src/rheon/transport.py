@@ -1,13 +1,13 @@
 """
-Unified Geodesic Entropic Unbalanced Wasserstein-Fisher-Rao (WFR) Transport &
-James-Stein Empirical-Bayes Prior Integration for Rheon.
+Geodesic Entropic Unbalanced Transport (WFR / Schrodinger Bridge) and
+Velocity Prior Calibration for Rheon v0.3.0.
 """
 from __future__ import annotations
 from typing import Optional
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.csgraph import shortest_path, minimum_spanning_tree, connected_components
 from scipy.linalg import eigh
+from scipy.sparse.csgraph import minimum_spanning_tree, shortest_path
 from scipy.sparse.linalg import eigsh
 
 
@@ -17,21 +17,20 @@ def sparse_local_graph(
     adj_local: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Build symmetric density-unbiased Riemannian local geodesic graph on M landmarks
-    using the canonical chi^2_d Berry-Harlim tangent ball plus MST connectivity guarantee.
+    Build the MST-augmented local tangent graph and compute intrinsic geodesic
+    shortest-path distances D_geo (continuously uniting connected manifolds and
+    disjoint-support temporal leaps without any hard metric switch).
     """
     M = D_mat.shape[0]
+    mst = minimum_spanning_tree(D_mat).toarray()
+    mst_mask = (mst + mst.T) > 0
     if adj_local is not None:
-        mask = adj_local.copy() & (~np.eye(M, dtype=bool))
+        mask = adj_local | mst_mask
     else:
         mask = (K_mat >= (1.0 / max(M, 2))) & (~np.eye(M, dtype=bool))
-    mst = minimum_spanning_tree(D_mat).toarray()
-    mask = mask | (mst > 0) | (mst.T > 0)
+        mask = mask | mst_mask
     edge_len = D_mat.copy()
     D_geo = shortest_path(sp.csr_matrix(np.where(mask, edge_len, 0.0)), directed=False)
-    bad = ~np.isfinite(D_geo)
-    if np.any(bad):
-        D_geo[bad] = D_mat[bad]
     return mask, edge_len, D_geo
 
 
@@ -43,15 +42,15 @@ def solve_unbalanced_wfr_timecourse(
     mass: np.ndarray,
     eps_a: np.ndarray,
     d_global: float,
+    adj_local: Optional[np.ndarray] = None,
 ) -> dict:
     """
-    Log-domain stabilized Geodesic Entropic Unbalanced WFR / Schrodinger Bridge across T >= 2 timepoints.
-    Uses the mesh-invariant Liero-Mielke-Savare length scale delta_* = (1/pi)*sqrt(2*d/mu_1).
-    Estimates proliferation/apoptosis log-mass growth rate g(x), edge tilt omega,
-    and forward-time Markov kernel P_fwd with zero backward leakage out of t_max.
+    Chizat-stabilized BLAS + exact log-domain fallback Geodesic Entropic Unbalanced Transport
+    across T >= 2 timepoints. Uses a single squared-Euclidean ground cost
+    C = D_ZZ^2 in denoised manifold space and the mesh-invariant Liero-Mielke-Savare length scale delta_* = (1/pi)*sqrt(2*d/mu_1).
     """
     T, M = rhos.shape
-    _, _, D_geo = sparse_local_graph(D_ZZ, K_sym)
+    _, _, D_geo = sparse_local_graph(D_ZZ, K_sym, adj_local=adj_local)
 
     eps_bar = float(np.average(eps_a, weights=mass))
     mst_max = float(minimum_spanning_tree(D_ZZ).max())
@@ -77,29 +76,27 @@ def solve_unbalanced_wfr_timecourse(
     mu1_glob = max(float((1.0 - ev1[1]) / max(eps_bridge, 1e-12)) if len(ev1) > 1 else 1.0, 1e-6)
     delta_lms = float((1.0 / np.pi) * np.sqrt(2.0 * d_global / mu1_glob))
 
-    is_disjoint = bool(mst_max > 2.5 * np.sqrt(eps_bar))
-    C_cost = (D_ZZ ** 2) if is_disjoint else (D_geo ** 2)
-    eps_ent = max(2.0 * eps_bar, float(np.median(C_cost)) * 0.015)
-    tau_fr = max(delta_lms ** 2, eps_ent)
+    # Single unified squared-Euclidean WFR ground cost in denoised manifold space (zero disjoint metric cliff!)
+    C_cost = D_ZZ ** 2
+    eps_ent = 2.0 * eps_bar
+    tau_fr = delta_lms ** 2
 
     Pi_total = np.zeros((M, M), dtype=np.float64)
     growth_num = np.zeros(M, dtype=np.float64)
     growth_den = np.zeros(M, dtype=np.float64)
     lam_ub = tau_fr / (tau_fr + eps_ent)
     K_log = -C_cost / eps_ent
-    # Stabilized kernel-domain BLAS Sinkhorn (60x faster than repeated M x M exp() with exact log absorption!)
     K_shift = float(np.max(K_log))
-    K_base = np.exp(K_log - K_shift)
+    K_base = np.exp(np.clip(K_log - K_shift, -700.0, 0.0))
 
     for k in range(T - 1):
-        dt = max(float(uniq_t[k + 1] - uniq_t[k]), 1e-6)
-        a_k = rhos[k]
-        b_k = rhos[k + 1]
+        dt = max(float(uniq_t[k + 1] - uniq_t[k]), 1e-12)
+        a_k = np.maximum(rhos[k], 1e-30)
+        b_k = np.maximum(rhos[k + 1], 1e-30)
         log_a = np.log(a_k)
         log_b = np.log(b_k)
-        # Fast BLAS Sinkhorn with exact unclipped absorption (Chizat et al. stabilized scaling:
-        # u_new = (a/Kv)^lam * exp(-(1-lam)*alpha_l - lam*K_shift)) and automatic fallback to
-        # exact log-domain Sinkhorn if the shifted kernel would overflow or absorb > 8 times.
+
+        # Chizat-stabilized BLAS Sinkhorn with automatic fallback to exact log-domain Sinkhorn
         alpha_l = np.zeros(M, dtype=np.float64)
         beta_l = np.zeros(M, dtype=np.float64)
         u_sc = np.ones(M, dtype=np.float64)
@@ -110,7 +107,7 @@ def solve_unbalanced_wfr_timecourse(
         use_log_fallback = False
         just_absorbed = False
 
-        for it in range(500):
+        for _ in range(500):
             Kv = K_cur @ v_sc
             if not np.all(np.isfinite(Kv)) or np.min(Kv) <= 1e-250:
                 use_log_fallback = True
@@ -183,15 +180,15 @@ def solve_unbalanced_wfr_timecourse(
             u_tot = alpha_l + np.log(u_sc)
             v_tot = beta_l + np.log(v_sc)
             log_Pi = K_log + u_tot[:, None] + v_tot[None, :]
+
         Pi_k = np.exp(log_Pi - np.max(log_Pi))
         Pi_k /= (Pi_k.sum() + 1e-30)
         Pi_total += Pi_k
-
         m_out = Pi_k.sum(axis=1)
-        m_out /= (m_out.sum() + 1e-30)
         g_k = np.log((m_out + 1e-12) / (rhos[k] + 1e-12)) / dt
-        growth_num += rhos[k] * g_k
-        growth_den += rhos[k]
+        w_k = rhos[k]
+        growth_num += w_k * g_k
+        growth_den += w_k
 
     growth_lm = growth_num / np.maximum(growth_den, 1e-12)
     growth_lm -= np.average(growth_lm, weights=mass)
@@ -202,11 +199,12 @@ def solve_unbalanced_wfr_timecourse(
     omega = np.log((Pi_total + pi_floor) / (Pi_total.T + pi_floor))
     t_mean_lm = (uniq_t[:, None] * rhos).sum(axis=0) / np.maximum(rhos.sum(axis=0), 1e-15)
 
+    # Smooth transport kernel regularized by vanishing local diffusion on zero-outflow terminal states
     out_mass = Pi_total.sum(axis=1)
     P_loc = K_sym * mass[None, :]
     P_loc /= np.maximum(P_loc.sum(axis=1, keepdims=True), 1e-30)
-    out_scale = float(np.percentile(out_mass[out_mass > 0], 50)) if np.any(out_mass > 0) else 1.0
-    alpha_fwd = out_mass / (out_mass + 0.05 * out_scale + 1e-30)
+    mean_out = float(np.mean(out_mass)) + 1e-30
+    alpha_fwd = out_mass / (out_mass + mean_out * 1e-2)
     P_wfr_row = Pi_total / np.maximum(out_mass[:, None], 1e-30)
     P_fwd = alpha_fwd[:, None] * P_wfr_row + (1.0 - alpha_fwd[:, None]) * P_loc
 
@@ -214,8 +212,8 @@ def solve_unbalanced_wfr_timecourse(
         "Pi_total": Pi_total, "J_wfr": J_wfr, "omega": omega,
         "growth_lm": growth_lm, "div_J": div_J, "t_mean_lm": t_mean_lm,
         "rhos": rhos, "uniq_t": uniq_t, "D_geo": D_geo,
-        "is_disjoint": is_disjoint, "delta_lms": delta_lms,
-        "eps_bridge": eps_bridge, "P_bridge": P1, "P_fwd": P_fwd,
+        "delta_lms": delta_lms, "eps_bridge": eps_bridge,
+        "P_bridge": P1, "P_fwd": P_fwd,
     }
 
 
@@ -223,84 +221,87 @@ def find_timecourse_roots_and_sinks(
     rhos: np.ndarray,
     D_ZZ: np.ndarray,
     eps_a: np.ndarray,
+    delta_lms: Optional[float] = None,
 ) -> tuple[list[int], list[int]]:
     """
-    Local density mode discovery at t_0 (roots) and t_{T-1} (terminals),
-    capturing both expanding and tiny contracting/apoptotic terminal lineages.
+    Spectral-scale 0-D Morse superlevel mode discovery at t_0 (roots) and t_{T-1} (sinks).
+    Uses the mesh-invariant Liero-Mielke-Savare length delta_* for mode separation
+    (zero global diameter heuristics).
     """
+    from .tpt import morse_superlevel_peaks
+
     M = D_ZZ.shape[0]
-    eps_m = float(np.median(eps_a))
-    K_tight = np.exp(-(D_ZZ ** 2) / (4.0 * eps_m))
-    adj_t = (K_tight >= np.exp(-2.0)) & (~np.eye(M, dtype=bool))
-    P_sm = np.where(adj_t, K_tight, 0.0)
+    eps_geom = np.sqrt(np.outer(eps_a, eps_a))
+    K_loc = np.exp(-(D_ZZ ** 2) / (4.0 * np.maximum(eps_geom, 1e-12)))
+    adj_t = (K_loc >= np.exp(-2.0)) & (~np.eye(M, dtype=bool))
+    P_sm = np.where(adj_t, K_loc, 0.0)
     P_sm /= np.maximum(P_sm.sum(axis=1, keepdims=True), 1e-30)
-    adj_sp = sp.csr_matrix(adj_t, dtype=np.float32)
-    adj2 = ((adj_sp @ adj_sp).toarray() > 0) | adj_t
-    np.fill_diagonal(adj2, False)
-    diam = float(np.max(D_ZZ)) + 1e-12
+
+    sep_spec = 0.5 * float(delta_lms) if (delta_lms is not None and delta_lms > 0.0) else 0.0
 
     def _find_modes(rho_vec: np.ndarray) -> list[int]:
-        rho_sm = 0.5 * rho_vec + 0.5 * (P_sm @ rho_vec)
-        peaks = []
-        for a in range(M):
-            if rho_sm[a] < 0.1 / M:
-                continue
-            nbrs = np.where(adj2[a])[0]
-            if len(nbrs) == 0 or rho_sm[a] >= np.max(rho_sm[nbrs]):
-                peaks.append((a, float(rho_sm[a])))
-        peaks.sort(key=lambda x: -x[1])
+        rho_sm = rho_vec.copy()
+        for _ in range(4):
+            rho_sm = P_sm @ rho_sm
+        cand_peaks, prom_r, _ = morse_superlevel_peaks(rho_sm, adj_t, rel_prom_min=0.25)
+        rho_max = float(np.max(rho_sm)) + 1e-30
         modes = []
-        for a, _ in peaks:
-            if all(D_ZZ[a, b] >= 0.25 * diam for b in modes):
-                if rho_vec[D_ZZ[a] <= 0.20 * diam].sum() >= 0.005:
-                    modes.append(a)
+        for a in cand_peaks:
+            if prom_r[a] < 0.05 * rho_max:
+                continue
+            if any(D_ZZ[a, b] < max(sep_spec, 3.0 * np.sqrt(eps_a[a] + eps_a[b])) for b in modes):
+                continue
+            modes.append(a)
         return modes if modes else [int(np.argmax(rho_sm))]
 
     roots = _find_modes(rhos[0])
-    sinks = [s for s in _find_modes(rhos[-1]) if s not in set(roots)]
+    sinks = [s for s in _find_modes(rhos[-1]) if all(D_ZZ[s, r] >= max(sep_spec, 3.0 * np.sqrt(eps_a[s] + eps_a[r])) for r in roots)]
     if not sinks:
-        sinks = [int(np.argmax(rhos[-1]))]
+        sinks = [int(np.argmax(np.min(D_ZZ[:, roots], axis=1) * rhos[-1]))]
     return roots, sinks
 
 
-def james_stein_velocity_prior(
-    Z_c: np.ndarray,
-    V_lm_c: np.ndarray,
+def calibrate_velocity_prior(
+    Zc: np.ndarray,
+    vel_lm: np.ndarray,
     vel_den_cells: np.ndarray,
     argmax_lm_cells: np.ndarray,
     lm_c: np.ndarray,
-    K_c: np.ndarray,
+    Kc: np.ndarray,
     eps_c: np.ndarray,
     omega_time: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, float]:
     """
-    Tangent-projected velocity 1-form with James-Stein positive-part shrinkage.
-    Automatically rejects noisy or inverted multi-rate RNA velocity (w -> 0).
+    Tangent-projected 1-form for an optional external velocity prior, calibrated continuously:
+    - When temporal transport omega_time is present: positive-part cosine alignment max(0, cos)^2.
+    - Without time labels: within-landmark signal-to-noise shrinkage max(0, 1 - sigma_within^2 / sigma_total^2).
     """
-    Mc = Z_c.shape[0]
-    dZ = Z_c[None, :, :] - Z_c[:, None, :]
-    V_avg = 0.5 * (V_lm_c[:, None, :] + V_lm_c[None, :, :])
-    scale = 0.5 * (eps_c[:, None] + eps_c[None, :])
-    omega_vel = np.einsum("ijk,ijk->ij", V_avg, dZ) / (2.0 * scale + 1e-12)
-    local_w = K_c * (~np.eye(Mc, dtype=bool))
-    local_w /= (local_w.sum() + 1e-30)
+    Mc = Zc.shape[0]
+    diff = Zc[None, :, :] - Zc[:, None, :]
+    v_avg = 0.5 * (vel_lm[:, None, :] + vel_lm[None, :, :])
+    eps_g = np.sqrt(np.outer(eps_c, eps_c))
+    omega_vel = np.sum(diff * v_avg, axis=2) / (2.0 * np.maximum(eps_g, 1e-12))
+    omega_vel = 0.5 * (omega_vel - omega_vel.T)
 
     if omega_time is not None:
-        num = float(np.sum(local_w * omega_vel * omega_time))
-        den = float(np.sqrt(np.sum(local_w * (omega_vel ** 2)) * np.sum(local_w * (omega_time ** 2))) + 1e-12)
-        cos_agree = num / den
-        if cos_agree <= 0.0:
-            return np.zeros((Mc, Mc), dtype=np.float64), 0.0
-        w_js = float(max(0.0, cos_agree ** 2))
-        return w_js * omega_vel, w_js
+        mask = (Kc > 1e-4) & (~np.eye(Mc, dtype=bool))
+        a = omega_vel[mask]
+        b = omega_time[mask]
+        denom = float(np.linalg.norm(a) * np.linalg.norm(b)) + 1e-12
+        cos_agree = float(np.dot(a, b) / denom)
+        w = max(0.0, cos_agree) ** 2
+        return w * omega_vel, float(w)
 
-    # Estimate noise variance from within-landmark velocity scatter vs coherent landmark signal
-    # Map global landmark indices to local 0..Mc-1
-    lm_map = {int(g): i for i, g in enumerate(lm_c)}
-    local_ids = np.array([lm_map.get(int(g), 0) for g in argmax_lm_cells], dtype=int)
-    V_hat = V_lm_c[local_ids]
-    resid_var = float(np.mean(np.sum((vel_den_cells - V_hat) ** 2, axis=1)))
-    sig_var = float(np.mean(np.sum(V_lm_c ** 2, axis=1)))
-    n_eff = max(1.0, float(len(vel_den_cells)) / max(Mc, 1))
-    w_js = float(max(0.0, 1.0 - (resid_var / n_eff) / (sig_var + 1e-12)))
-    return w_js * omega_vel, w_js
+    # Filter strictly to cells assigned to landmarks inside this component (never corrupting landmark 0!)
+    lm_map = {int(g): idx for idx, g in enumerate(lm_c)}
+    valid_cells = np.array([int(g) in lm_map for g in argmax_lm_cells], dtype=bool)
+    if valid_cells.sum() < 2:
+        return np.zeros((Mc, Mc), dtype=np.float64), 0.0
+    local_ids = np.array([lm_map[int(g)] for g in argmax_lm_cells[valid_cells]], dtype=int)
+    v_sub = vel_den_cells[valid_cells]
+    resid = v_sub - vel_lm[local_ids]
+    resid_var = float(np.mean(np.sum(resid ** 2, axis=1)))
+    sig_var = float(np.mean(np.sum(vel_lm ** 2, axis=1)))
+    n_eff = max(1.0, float(len(v_sub)) / max(Mc, 1))
+    w = float(max(0.0, 1.0 - (resid_var / n_eff) / (sig_var + 1e-12)))
+    return w * omega_vel, w
