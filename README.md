@@ -4,6 +4,11 @@
 
 **Self-calibrating, splicing-free manifold flow, persistent-cohomology cycle, and non-equilibrium cell-fate inference at million-cell scale.**
 
+https://github.com/user-attachments/assets/872b87db-5e7b-4820-9efb-927b95f4ef9e
+
+*Rheon — A cell at a fork (4:37 explainer; [full 1080p60 master MP4](https://github.com/openevidence/rheon/releases/download/v0.2.0/RHEON_explainer_1080p60.mp4)).*
+
+
 Rheon (*Greek: rheo, "to flow"*) unifies snapshot manifolds, longitudinal multi-timepoint experiments with differential proliferation and apoptosis, and optional directional priors under a single mesoscopic operator framework. Install via `pip install rheon-sc`.
 
 ---
